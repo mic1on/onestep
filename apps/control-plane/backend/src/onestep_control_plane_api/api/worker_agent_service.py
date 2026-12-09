@@ -745,37 +745,6 @@ def create_restart_deployment_command(
     )
 
 
-async def dispatch_worker_agent_command(
-    db: Session,
-    *,
-    command: WorkerAgentCommand,
-    send_queue,
-    session_id: str,
-) -> WorkerAgentCommand:
-    now = utcnow()
-    command.status = "dispatched"
-    command.session_id = session_id
-    command.dispatched_at = now
-    command.updated_at = now
-    if command.deployment_id is not None:
-        record_worker_deployment_event(
-            db,
-            deployment_id=command.deployment_id,
-            worker_agent_id=command.worker_agent_id,
-            event_type="command_dispatched",
-            message=f"{command.kind} command dispatched",
-            payload={
-                "command_id": str(command.command_id),
-                "kind": command.kind,
-                "session_id": session_id,
-            },
-        )
-    db.commit()
-    db.refresh(command)
-    await send_queue.put(build_worker_agent_command_message(command).model_dump(mode="json"))
-    return command
-
-
 def _mark_worker_agent_command_dispatched(
     db: Session,
     *,

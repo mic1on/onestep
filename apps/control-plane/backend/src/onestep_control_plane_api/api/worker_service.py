@@ -17,17 +17,9 @@ from onestep_control_plane_api.api.schemas import (
     WorkerDeployRequest,
     WorkerUpdateRequest,
 )
-from onestep_control_plane_api.api.worker_agent_connection_registry import (
-    worker_agent_connection_registry,
-)
 from onestep_control_plane_api.api.worker_agent_service import (
-    build_worker_deployment_summary,
-    create_start_deployment_command,
-    create_worker_deployment,
     create_worker_deployment_native,
-    create_workflow_package,
     create_workflow_package_native,
-    dispatch_worker_agent_command,
     get_workflow_package_or_404,
     get_workflow_package_path_or_404,
 )
@@ -300,55 +292,6 @@ def compile_worker_package(db: Session, worker: Worker) -> CompiledWorkerPackage
 
 def compile_worker_package_for_download(db: Session, worker_id: UUID) -> CompiledWorkerPackage:
     return compile_worker_package(db, get_worker_or_404(db, worker_id))
-
-
-async def deploy_worker(
-    db: Session,
-    worker_id: UUID,
-    request: WorkerDeployRequest,
-) -> dict[str, object]:
-    worker = get_worker_or_404(db, worker_id)
-    compiled_package = compile_worker_package(db, worker)
-
-    merged_pkg = create_workflow_package(
-        db,
-        workflow_id=uuid4(),
-        version=worker.updated_at.isoformat() if worker.updated_at else "deploy",
-        filename=compiled_package.filename,
-        content_type="application/zip",
-        content=compiled_package.content,
-        entrypoint="worker.yaml",
-        created_by="worker-builder",
-    )
-    from onestep_control_plane_api.api.schemas import WorkerDeploymentCreateRequest
-
-    deployment_env = request.env if request.env is not None else worker.env_json
-    deployment = create_worker_deployment(
-        db,
-        WorkerDeploymentCreateRequest(
-            workflow_package_id=str(merged_pkg.package_id),
-            worker_agent_id=request.worker_agent_id,
-            desired_status=request.desired_status,
-            env=deployment_env,
-        ),
-        created_by="worker-builder",
-    )
-    if deployment.desired_status == "running":
-        command = create_start_deployment_command(
-            db,
-            deployment=deployment,
-            package=merged_pkg,
-            env=_deployment_runtime_env(worker, deployment_env),
-        )
-        live_connection = await worker_agent_connection_registry.get(deployment.worker_agent_id)
-        if live_connection is not None:
-            await dispatch_worker_agent_command(
-                db,
-                command=command,
-                send_queue=live_connection.send_queue,
-                session_id=live_connection.session_id,
-            )
-    return build_worker_deployment_summary(deployment).model_dump()
 
 
 async def deploy_worker_native(worker_id: UUID, request: WorkerDeployRequest) -> dict[str, object]:
