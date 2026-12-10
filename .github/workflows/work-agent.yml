@@ -80,7 +80,7 @@ jobs:
           .release-smoke/bin/onestep-agent --help
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: work-agent-dist
           path: apps/work-agent/dist/*
