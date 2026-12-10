@@ -36,11 +36,11 @@ dependencies = [
 # out of the default dependencies so the production image
 # (`uv sync --frozen --no-dev`) does not ship a test-only driver.
 test = [
-  "aiosqlite>=0.20.0",
+  "aiosqlite>=0.22.1",
   "pytest>=8.4.0",
 ]
 dev = [
-  "aiosqlite>=0.20.0",
+  "aiosqlite>=0.22.1",
   "pytest>=8.4.0",
   "ruff>=0.13.0",
 ]
