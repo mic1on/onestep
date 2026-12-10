@@ -50,7 +50,7 @@ done
 if "$PYTHON_BIN" - <<'PY'
 import sys
 
-raise SystemExit(0 if sys.version_info >= (3, 10) else 1)
+raise SystemExit(0 if sys.version_info >= (3, 11) else 1)
 PY
 then
   if command -v uv >/dev/null 2>&1; then
@@ -60,5 +60,5 @@ then
     echo "==> plugins/onestep-kafka/tests (uv not found, skipped)"
   fi
 else
-  echo "==> plugins/onestep-kafka/tests (requires Python >=3.10, skipped)"
+  echo "==> plugins/onestep-kafka/tests (requires Python >=3.11, skipped)"
 fi

@@ -21,7 +21,7 @@ Webhook 场景。你只需用 `source` 和可选的 `sink` 声明一个任务，
 - **多种调度方式**：间隔、Cron、Webhook、基于数据库的队列
 - **生产可用**：重试、死信、超时、状态存储、指标、控制面 Reporter
 - **两种配置方式**：纯 Python，或声明式 YAML
-- 支持 Python 3.9+
+- 支持 Python 3.11+
 
 ## 快速开始
 
@@ -32,7 +32,7 @@ pip install onestep
 # 可选扩展：
 pip install 'onestep[yaml]'          # YAML 任务定义
 pip install 'onestep[control-plane]' # 向 onestep-control-plane 上报遥测
-pip install 'onestep[kafka]'         # Kafka topic source/sink，Python 3.10+
+pip install 'onestep[kafka]'         # Kafka topic source/sink
 pip install 'onestep[elasticsearch]' # Elasticsearch/OpenSearch bulk sink
 pip install 'onestep[clickhouse]'    # ClickHouse 表 sink
 pip install 'onestep[mongodb]'       # MongoDB 轮询、变更流和 sink

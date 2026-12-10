@@ -10,7 +10,7 @@ table; it does not create or migrate ClickHouse schema.
 pip install onestep-clickhouse
 ```
 
-Python 3.9 or newer and `onestep>=1.7.1` are required.
+Python 3.11 or newer and `onestep>=1.7.1` are required.
 
 ## Python usage
 

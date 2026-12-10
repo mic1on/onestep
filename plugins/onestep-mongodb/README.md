@@ -10,7 +10,7 @@ streams, and acknowledged collection insert or stable-key upsert sinks for
 pip install onestep-mongodb
 ```
 
-The plugin requires Python 3.9 or newer, `onestep>=1.7.1`, and
+The plugin requires Python 3.11 or newer, `onestep>=1.7.1`, and
 `pymongo>=4.13`. It uses PyMongo's native `AsyncMongoClient`; Motor is not used.
 
 ## Python
