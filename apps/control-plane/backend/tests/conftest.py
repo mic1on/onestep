@@ -1,4 +1,7 @@
 import asyncio
+import os
+import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import Generator
@@ -35,79 +38,109 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import NullPool, StaticPool
+from sqlalchemy.pool import NullPool
 
 TEST_INGEST_TOKEN = "test-ingest-token"
 TEST_WORKER_AGENT_REGISTRATION_TOKEN = "test-worker-registration-token"
 TEST_HEAD_REVISION = get_expected_migration_heads()[0]
 
 
+#: Directory holding every test database. File-backed, not ``:memory:``: see
+#: ``shared_cache_sync_url`` for why the in-memory form cannot survive
+#: concurrent use from the TestClient thread.
+_TEST_DB_ROOT = tempfile.mkdtemp(prefix="onestep-test-db-")
+
+
 def shared_cache_database_name() -> str:
-    """A unique name for one test's shared in-memory SQLite database."""
+    """A unique name for one test's SQLite database."""
 
     return f"onestep_test_{uuid.uuid4().hex}"
 
 
-def shared_cache_sync_url(name: str) -> str:
-    """Sync URL for a shared in-memory database.
+def _database_path(name: str) -> str:
+    """Resolve a database name to a file path under the shared test root."""
 
-    ``uri=true`` MUST stay inside the URL. SQLAlchemy's sqlite dialect builds
-    ``uri`` into the DBAPI connect arguments only from the URL query, and
-    silently drops it when passed through ``connect_args``. Without it the
-    whole ``file:...`` string is treated as a literal filename, which creates a
-    stray file in the working directory and silently turns the database into a
-    file-backed one that leaks state between runs.
+    if os.path.isabs(name):
+        return name
+    return os.path.join(_TEST_DB_ROOT, f"{name}.db")
+
+
+def shared_cache_sync_url(name: str) -> str:
+    """Sync URL for one test's file-backed SQLite database.
+
+    This used to be ``file:...?mode=memory&cache=shared``. The in-memory form
+    cannot be used: with ``StaticPool`` a single DBAPI connection is shared by
+    the pytest thread and the TestClient's AnyIO worker thread, and SQLAlchemy
+    sessions are not thread-safe. Concurrent use of one connection corrupts
+    cursor/transaction state, which surfaced in CI as rows that vanished
+    between a seeded fixture and the request under test (``assert 2 == 3``,
+    ``'offline' == 'online'``, ``ObjectDeletedError``). A file-backed database
+    lets each thread own its own connection; ``create_test_engine`` enables WAL
+    so readers and the writer stop blocking each other.
     """
 
-    return f"sqlite+pysqlite:///file:{name}?mode=memory&cache=shared&uri=true"
+    return f"sqlite+pysqlite:///{_database_path(name)}"
 
 
 def shared_cache_async_url(name: str) -> str:
-    """Async URL for the same shared in-memory database as the sync URL."""
+    """Async URL for the same file-backed database as the sync URL."""
 
-    return f"sqlite+aiosqlite:///file:{name}?mode=memory&cache=shared&uri=true"
+    return f"sqlite+aiosqlite:///{_database_path(name)}"
 
 
 def assert_uri_query_is_honoured(engine) -> None:
-    """Guard the silent failure mode described in ``shared_cache_sync_url``."""
+    """Guard the silent failure mode described in ``shared_cache_sync_url``.
 
-    _, connect_args = engine.dialect.create_connect_args(engine.url)
-    assert connect_args.get("uri") is True, (
-        "the shared-cache URL lost its uri=true query parameter; SQLAlchemy's sqlite "
-        "dialect drops `uri` passed via connect_args, and without it the shared "
-        "in-memory database silently degrades to a stray file-backed one"
+    The database must stay file-backed. A ``:memory:`` URL would silently put
+    every thread back on one shared connection, which is the flake this guard
+    exists to prevent.
+    """
+
+    database = engine.url.database or ""
+    assert database and database != ":memory:", (
+        f"test database URL resolved to {database!r}; tests must use a file-backed "
+        "SQLite database so the pytest thread and the TestClient thread do not share "
+        "one DBAPI connection"
     )
 
 
 def create_test_engine(name: str | None = None):
-    """Sync engine over a shared in-memory database.
+    """Sync engine over one test's file-backed database.
 
-    ``StaticPool`` keeps exactly one connection open for the whole test, which
-    is what keeps the shared in-memory database alive: SQLite destroys it once
-    the last connection closes, and the async engine relies on the sync engine
-    holding it open.
+    ``NullPool`` gives every checkout its own connection. The pytest thread and
+    the TestClient's AnyIO worker thread therefore never share one DBAPI
+    connection, which SQLAlchemy sessions cannot do safely.
     """
 
     database_name = name or shared_cache_database_name()
     engine = create_engine(
         shared_cache_sync_url(database_name),
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+        connect_args={"check_same_thread": False, "timeout": 30},
+        poolclass=NullPool,
     )
+
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite(dbapi_connection: object, _: object) -> None:
+        cursor = dbapi_connection.cursor()
+        # WAL lets the reader and the writer proceed concurrently instead of
+        # blocking on a shared-cache table lock.
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
     assert_uri_query_is_honoured(engine)
     return engine
 
 
 def create_test_async_engine(name: str) -> AsyncEngine:
-    """Async engine over the SAME shared in-memory database as the sync engine.
+    """Async engine over the SAME file-backed database as the sync engine.
 
     ``NullPool`` is deliberate. The aiosqlite dialect defaults to ``StaticPool``
     for ``file:`` URLs, which would hold one aiosqlite connection (and its
     worker thread) across the separate event loops that each ``asyncio.run`` in
     a test creates. ``NullPool`` opens a connection per checkout inside the
-    loop that uses it. The sync ``StaticPool`` connection keeps the shared
-    in-memory database alive, because SQLite destroys it once the last
-    connection to it closes.
+    loop that uses it.
     """
 
     engine = create_async_engine(
@@ -238,9 +271,21 @@ def configure_ingest_tokens() -> Generator[None, None, None]:
     settings.ingest_tokens = original_tokens
 
 
+@pytest.fixture(autouse=True, scope="session")
+def cleanup_test_databases() -> Generator[None, None, None]:
+    """Delete every test database file once the session is over.
+
+    Each test owns a uniquely named file, so nothing has to be torn down
+    per test; the whole directory goes at the end.
+    """
+
+    yield
+    shutil.rmtree(_TEST_DB_ROOT, ignore_errors=True)
+
+
 @pytest.fixture()
 def test_database_name() -> str:
-    """One shared in-memory database name per test."""
+    """One database name per test."""
 
     return shared_cache_database_name()
 
@@ -259,7 +304,6 @@ def test_engine(test_database_name):
             {"version_num": TEST_HEAD_REVISION},
         )
     yield engine
-    Base.metadata.drop_all(engine)
     engine.dispose()
 
 
@@ -285,7 +329,6 @@ def async_test_engine(test_database_name) -> Generator[AsyncTestHarness, None, N
         yield harness
     finally:
         harness.dispose()
-        Base.metadata.drop_all(keeper)
         keeper.dispose()
 
 
@@ -324,7 +367,6 @@ def async_db(test_database_name, monkeypatch) -> Generator[AsyncTestHarness, Non
         yield harness
     finally:
         harness.dispose()
-        Base.metadata.drop_all(keeper)
         keeper.dispose()
 
 
