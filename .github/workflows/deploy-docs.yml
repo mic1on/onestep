@@ -70,7 +70,7 @@ jobs:
           cache-dependency-path: docs/pnpm-lock.yaml
 
       - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Install docs dependencies
         working-directory: docs
