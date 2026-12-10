@@ -1,0 +1,81 @@
+version: 2
+
+# Every entry below points at a directory that actually holds a lockfile
+# Dependabot can read, verified against the 124 open alerts this repository
+# already carries (each alert names its `manifest_path`).
+#
+# Not listed on purpose:
+#   - /package-lock.json at the repo root is an empty shell with no sibling
+#     package.json, so an npm entry for "/" would resolve nothing.
+#   - every plugins/onestep-* package is a uv workspace member of the root
+#     project and has no lockfile of its own; their dependencies are pinned in
+#     the root uv.lock covered by the first entry. plugins/onestep-mongodb used
+#     to carry a second uv.lock that nothing read (no workflow or test installs
+#     from it) and that had been stale since 7b4aa27; it is deleted, so the
+#     plugin now resolves through the root lock like its siblings.
+#   - apps/control-plane/frontend is a pnpm workspace importer inside
+#     apps/control-plane/pnpm-lock.yaml. A separate entry there would make
+#     Dependabot resolve without a lockfile and fight the workspace lock.
+
+updates:
+  # Python — root uv workspace (core + all plugins without their own lock).
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+
+  # Python — control plane backend.
+  - package-ecosystem: pip
+    directory: /apps/control-plane
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+
+  # Python — worker agent.
+  - package-ecosystem: pip
+    directory: /apps/work-agent
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+
+  # npm — control plane UI workspace (package.json + pnpm-lock.yaml).
+  - package-ecosystem: npm
+    directory: /apps/control-plane
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+
+  # npm — VitePress docs site.
+  - package-ecosystem: npm
+    directory: /docs
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+
+  # npm — published @mic1on/onestep-client.
+  - package-ecosystem: npm
+    directory: /clients/ts
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci(deps)

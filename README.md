@@ -23,7 +23,7 @@ telemetry.
 - **Production-ready**: retries, dead-letter, timeouts, state stores, metrics,
   and an optional control-plane reporter
 - **Two config styles**: plain Python, or declarative YAML
-- Python 3.9+
+- Python 3.11+
 
 ## Quick start
 
@@ -34,7 +34,7 @@ pip install onestep
 # optional extras:
 pip install 'onestep[yaml]'          # YAML task definitions
 pip install 'onestep[control-plane]' # push telemetry to onestep-control-plane
-pip install 'onestep[kafka]'         # Kafka topic source/sink, Python 3.10+
+pip install 'onestep[kafka]'         # Kafka topic source/sink
 pip install 'onestep[elasticsearch]' # Elasticsearch/OpenSearch bulk sink
 pip install 'onestep[clickhouse]'    # ClickHouse table sink
 pip install 'onestep[mongodb]'       # MongoDB polling, change streams, and sink
@@ -313,7 +313,7 @@ events and default to `full_document: updateLookup`.
 | Use a MySQL table as a work queue | `mysql_table_queue` | `pip install 'onestep[mysql,yaml]'` |
 | Poll new/changed PostgreSQL rows | `postgres_incremental` | `pip install 'onestep[postgres,yaml]'` |
 | Claim jobs from PostgreSQL | `postgres_execution_source` | `pip install 'onestep[postgres,yaml]'` |
-| Consume a Kafka topic | `kafka_topic` | `pip install 'onestep[kafka,yaml]'` (Python 3.10+) |
+| Consume a Kafka topic | `kafka_topic` | `pip install 'onestep[kafka,yaml]'` |
 | Poll MongoDB / watch change streams | `mongodb_polling` / `mongodb_change_stream` | `pip install 'onestep[mongodb,yaml]'` |
 | Read SaaS tables (Feishu Bitable) | `feishu_bitable_incremental` | `pip install onestep-feishu-bitable` |
 | Write to MySQL / PostgreSQL | `mysql_table_sink` / `postgres_table_sink` | `pip install 'onestep[mysql,yaml]'` / `pip install 'onestep[postgres,yaml]'` |
@@ -480,7 +480,7 @@ resources:
     table: processed_orders
 ```
 
-Kafka (`pip install 'onestep[kafka,yaml]'`, Python 3.10+):
+Kafka (`pip install 'onestep[kafka,yaml]'`):
 
 ```yaml
 resources:

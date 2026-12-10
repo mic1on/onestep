@@ -159,7 +159,7 @@ buffer flush 和 identity persistence。
 从仓库根目录分别操作两个 Python 项目：
 
 ```bash
-# Runtime / plugins, Python 3.9+
+# Runtime / plugins, Python 3.11+
 uv sync --all-packages --extra test
 
 # Control plane, Python 3.11+
@@ -170,8 +170,8 @@ pnpm --dir apps/control-plane install --frozen-lockfile
 ```
 
 `apps/control-plane` 不加入根 uv workspace。服务端与 reporter 当前使用相同的
-Python distribution name，且 Python 版本范围不同；强行合并 workspace 会破坏
-Python 3.9 的 core 测试。
+Python distribution name，且分属不同的 lock 与测试流程；强行合并 workspace 会让
+两边的依赖解析互相牵制。
 
 ## 8. CI 边界
 

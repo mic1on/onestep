@@ -62,7 +62,7 @@ def test_database_plugin_workflows_gate_build_live_and_publish() -> None:
     for slug, (package, secret) in expected.items():
         text = (ROOT / ".github" / "workflows" / f"plugin-{slug}.yml").read_text(encoding="utf-8")
         assert f"PLUGIN_PACKAGE: {package}" in text
-        assert 'python-version: ["3.9", "3.10", "3.11", "3.12"]' in text
+        assert 'python-version: ["3.11", "3.12"]' in text
         assert "--sdist --wheel" in text and "twine check" in text
         assert "live-compatibility" in text
         assert "id-token: write" in text and secret in text

@@ -3,7 +3,7 @@ name = "onestep-sql"
 version = "0.7.2"
 description = "Unified MySQL, PostgreSQL, and SQLite connector plugin for onestep."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "onestep>=1.9.0",
@@ -13,7 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mysql = [
-    "asyncmy>=0.2.10",
+    "asyncmy>=0.2.17,<0.3",
     "cryptography>=41.0.0",
     "mysql-replication>=1.0.15",
 ]
@@ -24,7 +24,7 @@ sqlite = [
     "aiosqlite>=0.20.0",
 ]
 all = [
-    "asyncmy>=0.2.10",
+    "asyncmy>=0.2.17,<0.3",
     "cryptography>=41.0.0",
     "mysql-replication>=1.0.15",
     "psycopg[binary]>=3.2.0",

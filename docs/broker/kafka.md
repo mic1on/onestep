@@ -5,7 +5,7 @@ outline: deep
 
 # Kafka
 
-`onestep-kafka` 提供 Kafka topic source/sink，使用 `aiokafka`，要求 Python 3.10+。
+`onestep-kafka` 提供 Kafka topic source/sink，使用 `aiokafka`，要求 Python 3.11+。
 
 ## 安装
 

@@ -47,8 +47,8 @@ def test_published_schema_matches_generator() -> None:
 
     The published schema is generated from the complete official connector set,
     but the set that can be *installed* varies by environment: CI runs Python
-    3.9-3.12 and ``onestep-kafka`` requires >=3.10, so the 3.9 job registers
-    fewer types. A whole-document byte comparison therefore cannot hold
+    3.11-3.12, and a minimal install can register fewer types than a full
+    connector set. A whole-document byte comparison therefore cannot hold
     everywhere, and asserting it would fail CI on a legitimate environment gap.
 
     Instead this compares per resource type: anything registered here must be
@@ -98,10 +98,9 @@ def test_published_schema_matches_generator() -> None:
             "docs/public/schema/v1alpha1.json is stale; regenerate with "
             "`onestep schema --out docs/public/schema/v1alpha1.json`"
         )
-    # Otherwise some official connector is simply not installable here (e.g.
-    # onestep-kafka needs Python >=3.10, so the 3.9 CI job registers fewer
-    # types). That is an environment gap, not drift: the per-type comparison
-    # above still pins every type this environment can produce.
+    # Otherwise some official connector is simply not installable here. That
+    # is an environment gap, not drift: the per-type comparison above still
+    # pins every type this environment can produce.
 
 
 def test_schema_identity_is_stable() -> None:
