@@ -287,6 +287,30 @@ jobs:
           name: dist
           path: dist/*
 
+      # The release body is the hand-written CHANGELOG section; commit subjects
+      # cannot explain a release. Extracting here (rather than in the
+      # github-release job) means a missing section fails before PyPI is
+      # published, instead of leaving a released version with no notes.
+      - name: Extract CHANGELOG section
+        if: needs.prepare.outputs.publish_github_release == 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          # Written outside the repo so it cannot leak into the sdist.
+          python3 scripts/extract-changelog-section.py \
+            --changelog CHANGELOG.md \
+            --package onestep \
+            --version "$RELEASE_VERSION" \
+            --out "$RUNNER_TEMP/release-notes.md"
+          echo "Release notes: $(wc -c < "$RUNNER_TEMP/release-notes.md") bytes"
+
+      - name: Upload release notes
+        if: needs.prepare.outputs.publish_github_release == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+
   github-release:
     name: Publish GitHub release
     runs-on: ubuntu-latest
@@ -311,11 +335,19 @@ jobs:
           name: dist
           path: dist
 
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.checkout_ref }}
           files: dist/*
+          # The CHANGELOG section, then the generated PR list and Full
+          # Changelog link: `generate_release_notes` appends to `body_path`.
+          body_path: release-notes.md
           generate_release_notes: true
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
 

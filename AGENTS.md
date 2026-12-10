@@ -108,3 +108,9 @@ When updating this file, preserve this bar for all agents and keep entries conci
 - The Python floor is 3.11: `requires-python` in the root and every plugin `pyproject.toml`, the `Programming Language :: Python` classifiers, and every workflow matrix (`["3.11", "3.12"]`) move together. Changing one without the others makes the published metadata lie about what the package accepts.
 - 3.9 and 3.10 were dropped on 2026-12-10. Before that, `ubuntu-latest` became Ubuntu 26.04 (2026-10-19), which ships no 3.9 builds, and PR #269 pinned the 3.9 legs to `ubuntu-24.04`. That pin is gone with the 3.9 legs.
 - Adding a new leg above 3.12 is a `pyproject.toml` classifier plus a matrix entry; do not add a per-leg `os:` override unless a runner image actually lacks the interpreter.
+
+## Release notes
+
+- The GitHub release body is the `## onestep <version>` section of `CHANGELOG.md`, extracted by `scripts/extract-changelog-section.py` and passed to `softprops/action-gh-release` as `body_path`; `generate_release_notes` stays on and the action **appends** the PR list and Full Changelog link after it (verified against `v1.16.0`, where the hand-written notes were a prefix of the live body).
+- Extraction runs in the `build` job before `pypi`, so a version with no CHANGELOG section fails the release instead of publishing with empty notes. `tests/test_release_notes.py` pins the extractor, the workflow wiring, and that the current `pyproject.toml` version has notes.
+- Do not bump the root `pyproject.toml` version without adding the matching `## onestep <version>` section: the last test above fails otherwise.
