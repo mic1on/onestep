@@ -282,7 +282,7 @@ jobs:
           .release-smoke/bin/onestep check example/cli_app.yaml
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/*
