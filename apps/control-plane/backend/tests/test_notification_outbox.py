@@ -47,7 +47,7 @@ from onestep_control_plane_api.workers.notification_outbox_worker import (
 )
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, selectinload
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool
 
 
 def _utcnow() -> datetime:
@@ -756,16 +756,18 @@ def _build_session_factory():
 
     The three worker scenarios build their own database, so they need their own
     async harness too: the dispatch is async now, and ``_seed_pending_outbox``
-    must reach the same rows the sync factory seeded. A shared-cache URI bridges
-    the two engines, and the sync engine's ``StaticPool`` connection keeps the
-    in-memory database alive for the scenario.
+    must reach the same rows the sync factory seeded. Both engines point at one
+    file-backed database, so they see the same rows without sharing a
+    connection: the seeding session runs on the test thread and the dispatch
+    session on the event loop, and one DBAPI connection cannot safely serve
+    both.
     """
 
     name = f"onestep_outbox_{uuid4().hex}"
     engine = create_engine(
         shared_cache_sync_url(name),
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+        poolclass=NullPool,
     )
     Base.metadata.create_all(engine)
     async_harness = AsyncTestHarness(name)
