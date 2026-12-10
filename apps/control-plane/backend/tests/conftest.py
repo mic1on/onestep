@@ -388,9 +388,22 @@ def _ws_wait_until_quiescent(session, *, work_units_probe=None) -> None:
 
     There is no "handler finished" signal to await: ``_run`` awaits ``app(...)``
     and then sleeps forever, so its task future only completes on cancellation.
-    The probe below instead samples the harness's connection accounting and
-    returns once the connection count has been back at its idle value for
-    several consecutive samples, which means no work unit is checked out.
+    The probe below instead waits until both of these hold for several
+    consecutive samples:
+
+    * no work unit is checked out (the harness's connection accounting is back
+      at its idle value), and
+    * no frame is still queued in the test client's receive stream.
+
+    The second half is not redundant. A frame can sit in that stream while the
+    handler is still suspended *before* dequeuing it, so connection accounting
+    alone reports "idle" and the scope is cancelled with the frame dropped —
+    the last telemetry write of a test then never happens. Conversely, when the
+    handler has already returned, nobody will ever dequeue the frames still
+    queued, so an empty-buffer requirement alone would burn the whole timeout.
+    That happens two ways, and both must short-circuit: the handler rejected a
+    frame and closed the socket itself (a close frame is waiting on the send
+    stream), or it raised and the receive stream was torn down with it.
 
     This is a test-harness concern only. A real client keeps the socket open,
     and the handler's work units are shielded so a real cancellation still
@@ -405,11 +418,37 @@ def _ws_wait_until_quiescent(session, *, work_units_probe=None) -> None:
     deadline = time.monotonic() + _WS_DRAIN_TIMEOUT_S
     while stable_rounds < _WS_QUIESCENT_ROUNDS and time.monotonic() < deadline:
         time.sleep(_WS_QUIESCENT_POLL_S)
-        if work_units_probe() == idle:
+        if _ws_handler_finished(session):
+            # Nothing will ever dequeue the remaining frames, so there is no
+            # work left to drain by definition.
+            return
+        queued = session._receive_tx.statistics().current_buffer_used
+        if queued == 0 and work_units_probe() == idle:
             stable_rounds += 1
         else:
             idle = work_units_probe()
             stable_rounds = 0
+
+
+def _ws_handler_finished(session) -> bool:
+    """True once the handler has returned, however it returned.
+
+    ``WebSocketTestSession`` exposes no close code, so the observable evidence
+    is indirect: either the handler closed the socket (its close frame is
+    waiting on the send stream), or it raised and the receive stream lost its
+    last open channel.
+    """
+
+    if session._receive_tx.statistics().open_receive_streams == 0:
+        return True
+    stream = session._send_rx
+    if stream.statistics().current_buffer_used == 0:
+        return False
+    buffer = getattr(getattr(stream, "_state", None), "buffer", None)
+    if not buffer:
+        return False
+    queued_types = [getattr(frame, "get", lambda *_: None)("type") for frame in buffer]
+    return "websocket.close" in queued_types
 
 
 class _DrainingWebSocketSession:
