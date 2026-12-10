@@ -25,7 +25,7 @@ dependencies = [
   # "ValueError: the greenlet library is required to use this function".
   "sqlalchemy[asyncio]>=2.0.36",
   "uvicorn>=0.34.0",
-  "websockets>=12.0",
+  "websockets>=17.4",
 ]
 
 [project.optional-dependencies]
