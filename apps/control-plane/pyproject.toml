@@ -9,9 +9,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
-  "alembic>=1.16.0",
+  "alembic>=1.20.1",
   "cryptography>=49.0.0",
-  "fastapi>=0.116.0",
+  "fastapi>=0.165.2",
   "httpx>=0.28.0",
   "onestep[yaml,mysql,postgres,rabbitmq,redis,sqs,kafka]>=1.7.1",
   "onestep-feishu-bitable>=0.1.3",
@@ -24,8 +24,8 @@ dependencies = [
   # matches there and AsyncSession would fail at runtime with
   # "ValueError: the greenlet library is required to use this function".
   "sqlalchemy[asyncio]>=2.0.36",
-  "uvicorn>=0.34.0",
-  "websockets>=12.0",
+  "uvicorn>=0.55.0",
+  "websockets>=17.4",
 ]
 
 [project.optional-dependencies]
@@ -36,11 +36,11 @@ dependencies = [
 # out of the default dependencies so the production image
 # (`uv sync --frozen --no-dev`) does not ship a test-only driver.
 test = [
-  "aiosqlite>=0.20.0",
+  "aiosqlite>=0.22.1",
   "pytest>=8.4.0",
 ]
 dev = [
-  "aiosqlite>=0.20.0",
+  "aiosqlite>=0.22.1",
   "pytest>=8.4.0",
   "ruff>=0.13.0",
 ]
