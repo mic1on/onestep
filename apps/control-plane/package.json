@@ -7,5 +7,13 @@
     "ui:dev": "pnpm --filter onestep-control-plane-ui dev",
     "ui:build": "pnpm --filter onestep-control-plane-ui build",
     "ui:preview": "pnpm --filter onestep-control-plane-ui preview"
+  },
+  "pnpm": {
+    "overrides": {
+      "browserslist": "^4.29.6",
+      "source-map-js": "^1.3.0",
+      "baseline-browser-mapping": "^2.11.0",
+      "@babel/core": "^7.29.6"
+    }
   }
 }
