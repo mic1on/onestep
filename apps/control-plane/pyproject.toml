@@ -11,7 +11,7 @@ license = { text = "MIT" }
 dependencies = [
   "alembic>=1.16.0",
   "cryptography>=49.0.0",
-  "fastapi>=0.116.0",
+  "fastapi>=0.165.2",
   "httpx>=0.28.0",
   "onestep[yaml,mysql,postgres,rabbitmq,redis,sqs,kafka]>=1.7.1",
   "onestep-feishu-bitable>=0.1.3",
