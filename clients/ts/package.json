@@ -55,10 +55,10 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
     "pg": "^8.23.0",
-    "typescript": "^5.9.2"
+    "typescript": "^7.0.2"
   },
   "engines": {
     "node": ">=22.6.0"

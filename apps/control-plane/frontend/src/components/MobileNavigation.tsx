@@ -1,5 +1,5 @@
 import { useCallback, useState } from 'react';
-import { Bell, BookOpen, Github, LayoutDashboard, LogOut, MoreHorizontal, Server, X } from 'lucide-react';
+import { Bell, BookOpen, ExternalLink, LayoutDashboard, LogOut, MoreHorizontal, Server, X } from 'lucide-react';
 import type { ControlPlaneView } from '../appRoute';
 import { useI18n } from '../i18n';
 import LocaleSwitcher from './LocaleSwitcher';
@@ -67,7 +67,7 @@ export default function MobileNavigation({
             </div>
             <div className="flex items-center justify-between border-y border-slate-100 py-2"><span className="text-sm font-semibold text-slate-700">Language</span><LocaleSwitcher /></div>
             <a className="ui-pressable flex min-h-11 items-center gap-3 border-b border-slate-100 py-3 text-sm font-semibold text-slate-700" href="https://onestep.code05.com/" rel="noreferrer" target="_blank"><BookOpen className="h-5 w-5 text-slate-500" />{t('nav.docs')}</a>
-            <a className="ui-pressable flex min-h-11 items-center gap-3 border-b border-slate-100 py-3 text-sm font-semibold text-slate-700" href="https://github.com/mic1on/onestep" rel="noreferrer" target="_blank"><Github className="h-5 w-5 text-slate-500" />{t('nav.github')}</a>
+            <a className="ui-pressable flex min-h-11 items-center gap-3 border-b border-slate-100 py-3 text-sm font-semibold text-slate-700" href="https://github.com/mic1on/onestep" rel="noreferrer" target="_blank"><ExternalLink className="h-5 w-5 text-slate-500" />{t('nav.github')}</a>
             <button aria-busy={isLogoutPending} className="ui-pressable flex min-h-11 w-full items-center gap-3 py-3 text-left text-sm font-semibold text-rose-600 disabled:opacity-50" disabled={isLogoutPending} onClick={() => { closeMore(); onLogout(); }} type="button"><LogOut className="h-5 w-5" />{isLogoutPending ? t('button.signingOut') : t('button.signOut')}</button>
           </section>
         </div>

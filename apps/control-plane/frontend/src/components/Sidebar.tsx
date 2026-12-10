@@ -1,4 +1,4 @@
-import { Bell, BookOpen, Github, LayoutDashboard, LogOut, Server } from 'lucide-react';
+import { Bell, BookOpen, ExternalLink, LayoutDashboard, LogOut, Server } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { ControlPlaneView } from '../appRoute';
 import BrandLogo from './BrandLogo';
@@ -99,7 +99,7 @@ export default function Sidebar({
           rel="noreferrer"
           target="_blank"
         >
-          <Github className="h-4 w-4 text-slate-500" />
+          <ExternalLink className="h-4 w-4 text-slate-500" />
           <span className="hidden sm:inline">{t('nav.github')}</span>
         </a>
         <button
