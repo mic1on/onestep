@@ -41,6 +41,23 @@ async def assert_process_stopped(pid):
     pytest.fail(f"process {pid} is still executing (OS state {state!r})")
 
 
+async def wait_for_pid(path, *, polls=300, delay=0.01):
+    """Poll a pid file until it holds a pid.
+
+    Children write with ``open(path, "w").write(...)``, which creates the file
+    at truncation and only then writes the pid, so a reader that stops at
+    ``exists()`` can see "" and raise ValueError under CPU load.
+    """
+    last = ""
+    for _ in range(polls):
+        if path.exists():
+            last = path.read_text().strip()
+            if last.isdigit():
+                return int(last)
+        await asyncio.sleep(delay)
+    pytest.fail(f"pid file {path} stayed empty (no pid) after {polls} polls; last read {last!r}")
+
+
 def supervisor_at(path):
     return SubprocessSupervisor(
         work_dir=path,
@@ -120,11 +137,7 @@ def test_cancelling_preparation_reaps_real_subprocess(tmp_path, kind):
             )
         else:
             task = asyncio.create_task(supervisor.check(spec_at(tmp_path, script)))
-        for _ in range(200):
-            if pid_file.exists():
-                break
-            await asyncio.sleep(0.01)
-        pid = int(pid_file.read_text())
+        pid = await wait_for_pid(pid_file, polls=200)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -348,14 +361,15 @@ async def run():
         work_dir=Path({str(tmp_path)!r}), max_concurrent_deployments=1)
     asyncio.create_task(supervisor._run_subprocess([sys.executable, '-c', {inner!r}],
         cwd=Path({str(tmp_path)!r}), env=dict(os.environ), timeout_s=None, label='pip'))
-    while not Path({str(pid_file)!r}).exists():
+    pid_path = Path({str(pid_file)!r})
+    while not (pid_path.exists() and pid_path.read_text().strip()):
         await asyncio.sleep(0.01)
     os._exit(17)
 asyncio.run(run())
 """
         agent = await asyncio.create_subprocess_exec(sys.executable, "-c", program)
         assert await agent.wait() == 17
-        pid = int(pid_file.read_text())
+        pid = await wait_for_pid(pid_file, polls=1000)
         await assert_process_stopped(pid)
 
     asyncio.run(run())
@@ -378,11 +392,7 @@ def test_stop_kills_descendant_when_group_leader_exits_on_term(tmp_path, recover
         process = await supervisor.start(spec_at(tmp_path, parent))
         child_pid = None
         try:
-            for _ in range(300):
-                if ready.exists():
-                    break
-                await asyncio.sleep(0.01)
-            child_pid = int(ready.read_text())
+            child_pid = await wait_for_pid(ready)
             owner = supervisor
             if recovered:
                 # Simulate the original agent no longer having a monitor.
