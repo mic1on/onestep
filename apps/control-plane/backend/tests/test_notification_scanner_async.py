@@ -24,7 +24,7 @@ import zlib
 from datetime import UTC, datetime
 
 import pytest
-from conftest import shared_cache_async_url
+from conftest import AsyncTestHarness, shared_cache_async_url
 from onestep_control_plane_api.api.notification_service import (
     scan_and_dispatch_instance_connectivity_notifications,
     scan_and_dispatch_instance_connectivity_notifications_async,
@@ -49,64 +49,156 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 from test_notification_service import seed_channel, seed_runtime_service
 
 
-async def _await_quiescent(harness, *, timeout_s: float = 2.0) -> None:
+async def _await_quiescent(harness, *, timeout_s: float = 2.0, where: str) -> None:
     """Wait until the harness has no connection checked out and no open session.
 
-    ``aiosqlite`` closes its connection on a worker thread, so the pool's checkin
-    counter can settle a moment *after* a cancelled task has finished. Without
-    this, teardown's ``DROP TABLE`` can race a connection that is still closing
-    and fail with SQLite's "database table is locked" — a harness artifact that
-    says nothing about the code under test, but which would make the suite flaky.
+    A cancelled task can still be closing its work unit when the surrounding
+    test moves on, and teardown's ``DROP TABLE`` would then race a connection
+    that is still closing and fail with SQLite's "database table is locked" — a
+    harness artifact that says nothing about the code under test, but which
+    would make the suite flaky.
     """
 
-    await _await_release(harness, timeout_s=timeout_s)
+    await _await_release(harness, timeout_s=timeout_s, where=where)
 
 
-async def _await_release(harness, *, timeout_s: float = 2.0) -> None:
-    """Wait for the harness to report everything released.
+async def _await_release(harness, *, timeout_s: float = 2.0, where: str) -> None:
+    """Wait for the harness to report everything released, or fail loudly.
 
-    ``aiosqlite`` closes its connection on a worker thread, so the pool's
-    checkin counter can settle a moment *after* the cancelled task has
-    finished. Asserting "released" therefore means "released once the driver has
-    caught up", which is the actual guarantee; sampling the counters exactly once
-    right after cancellation would flake without saying anything about the code.
+    This used to return on timeout as well as on success, so a scan that never
+    closed its session passed silently — and only surfaced later as
+    ``RuntimeError: Event loop is closed`` from aiosqlite's worker thread once
+    ``asyncio.run`` closed the loop (#277). A timeout is now a failure that says
+    which condition never held and what the counters were.
+
+    Before raising, any session still tracked as open is closed *here*, in the
+    loop that opened it. That is the only safe place: awaiting an aiosqlite
+    connection's ``close()`` from another loop leaves the driver thread writing
+    into a loop that has gone away. Closing does not forgive the leak — the test
+    still fails with the diagnostics below.
     """
 
     if harness is None:
         return
     deadline = asyncio.get_running_loop().time() + timeout_s
-    while True:
-        if harness.checkedout() == 0 and not harness.open_sessions:
-            return
+    while not harness.released:
         if asyncio.get_running_loop().time() >= deadline:
-            return
+            # Sample before closing anything: after the stragglers are closed
+            # the counters read as released and the diagnosis is gone.
+            report = harness.release_report()
+            notes = await harness.close_stragglers()
+            detail = f"; {', '.join(notes)}" if notes else ""
+            raise AssertionError(
+                f"{where}: the harness was not released within {timeout_s}s "
+                f"({report}){detail}. Whatever opened the "
+                "session(s) must close them inside its own event loop."
+            )
         await asyncio.sleep(0.01)
 
 
 def assert_released(harness, *, context: str) -> None:
     """Assert that no session and no connection is still held.
 
-    ``open_sessions`` is the authoritative probe: it counts live ``AsyncSession``
-    objects, and a missing ``close()`` leaves one behind regardless of what the
-    pool counters say. That distinction matters here: with ``NullPool`` +
-    aiosqlite the *checkin* event is emitted from a driver worker thread, so
-    ``checkedout()`` can still read 1 for a connection that has in fact been
-    closed. Measured: a failing run reported ``checkouts=1, checkins=0`` with
-    ``open_sessions=0`` -- one checkout whose checkin event had not fired yet,
-    not a session left open.
-
-    So: no open session is required, and the connection counter is allowed a
-    grace of one pending checkin, documented rather than silently tolerated.
+    The judgement itself lives on the harness (``release_blockers``) so that this
+    helper, ``_await_release`` and fixture teardown cannot drift apart. Both
+    conditions are strict: ``open_sessions`` is the authoritative probe, and the
+    connection counters are checked with no pending-checkin grace, because a
+    completed ``close()`` always emits its checkin in the same loop iteration
+    (see ``AsyncTestHarness.release_blockers`` for the measurement).
     """
 
-    assert not harness.open_sessions, (
-        f"{context}: {len(harness.open_sessions)} session(s) left open"
-    )
-    assert harness.checkedout() <= 1, (
-        f"{context}: connection still checked out "
-        f"(checkouts={harness.checkouts}, checkins={harness.checkins}, "
-        f"open_sessions={len(harness.open_sessions)})"
-    )
+    blockers = harness.release_blockers()
+    assert not blockers, f"{context}: {', '.join(blockers)} ({harness.release_report()})"
+
+
+# ------------------------------------------------------------------------------------ #
+# The release helpers fail loudly instead of swallowing a leak (#277)
+# ------------------------------------------------------------------------------------ #
+
+
+def test_await_release_reports_the_leak_instead_of_returning(async_db) -> None:
+    """A timeout names the condition that never held and the counters (#277).
+
+    This used to be a bare ``return``, so a scenario that never closed its
+    session went on to pass. The failure message has to be enough to find the
+    leak from the test output alone.
+    """
+
+    async def scenario() -> None:
+        leaked = async_db.session()
+        await leaked.execute(text("SELECT 1"))
+
+        with pytest.raises(AssertionError) as failure:
+            await _await_release(async_db, timeout_s=0.05, where="the stuck scenario")
+
+        message = str(failure.value)
+        assert "the stuck scenario" in message
+        assert "0.05s" in message
+        assert "open_sessions=1" in message
+        assert "checkedout=1" in message
+        assert "checkouts=1" in message
+        assert "checkins=0" in message
+        # The straggler was closed in this loop, which is the only loop that can
+        # close it -- and the timeout still failed the test above.
+        assert async_db.released
+
+    asyncio.run(scenario())
+
+
+def test_a_leaked_session_is_closed_in_its_own_loop(async_db) -> None:
+    """A leftover session is closed before its event loop goes away (#277).
+
+    Closing an aiosqlite connection after ``asyncio.run`` has closed its loop
+    leaves the driver's worker thread writing into a dead loop: pytest reports
+    ``PytestUnhandledThreadExceptionWarning`` with ``RuntimeError: Event loop is
+    closed`` while the test still passes. ``threading.excepthook`` is captured
+    here because that is exactly the path pytest's warning is derived from.
+    """
+
+    escaped: list[BaseException] = []
+    original_hook = threading.excepthook
+
+    def record(args: threading.ExceptHookArgs) -> None:
+        escaped.append(args.exc_value)
+        original_hook(args)
+
+    async def scenario() -> None:
+        leaked = async_db.session()
+        await leaked.execute(text("SELECT 1"))
+        assert not async_db.released
+
+        with pytest.raises(AssertionError, match="not released"):
+            await _await_release(async_db, timeout_s=0.05, where="a leaked session")
+
+        assert async_db.released
+        assert async_db.checkouts == async_db.checkins
+
+    threading.excepthook = record
+    try:
+        asyncio.run(scenario())
+        # Nothing may still be queued for the loop asyncio.run just closed.
+        time.sleep(0.2)
+    finally:
+        threading.excepthook = original_hook
+
+    assert [exc for exc in escaped if "Event loop is closed" in str(exc)] == []
+
+
+def test_harness_teardown_fails_when_a_session_was_never_closed() -> None:
+    """Teardown proves the harness is released; it cannot repair it (#277).
+
+    A session can only be closed from the loop that opened it, so ``dispose()``
+    must not try. Leaving one open has to be an error instead of a no-op.
+    """
+
+    harness = AsyncTestHarness("dispose_probe")
+    leftover = harness.session()
+
+    with pytest.raises(AssertionError, match="was not released at teardown"):
+        harness.dispose()
+
+    asyncio.run(leftover.close())
+    harness.dispose()
 
 
 def _build_app() -> object:
@@ -116,6 +208,26 @@ def _build_app() -> object:
     app.state.background_task_states = build_default_background_task_states()
     app.state.background_task_refs = {NOTIFICATION_MISSED_START_SCANNER_NAME: None}
     return app
+
+
+async def _await_scan_succeeded(app, *, timeout_s: float = 2.0) -> None:
+    """Wait until the scanner recorded a successful scan, before cancelling it.
+
+    Cancelling as soon as the scan *body* signals says nothing about whether the
+    work unit finished: ``mark_success`` runs only after ``session_scope`` has
+    committed and closed, and closing always yields to the event loop at least
+    once. Waiting for the recorded success keeps these readiness assertions off
+    the cancellation race instead of pinning them to it.
+    """
+
+    state = app.state.background_task_states[NOTIFICATION_MISSED_START_SCANNER_NAME]
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while state.last_success_at is None:
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError(
+                f"the scanner recorded no successful scan within {timeout_s}s"
+            )
+        await asyncio.sleep(0.01)
 
 
 async def _cancel_together(*tasks: asyncio.Task) -> None:
@@ -875,7 +987,7 @@ async def _run_two_scanners(
         await asyncio.sleep(0.01)
 
     await _cancel_together(*tasks)
-    await _await_release(_active_harness)
+    await _await_release(_active_harness, where="two contended scanners")
 
 
 # --------------------------------------------------------------------------------------
@@ -1041,7 +1153,7 @@ def test_leader_scan_produces_a_delivery(async_db, db_session) -> None:
         # the scanner's shutdown path.
         await asyncio.wait_for(completed.wait(), timeout=5)
         await _cancel_together(task)
-        await _await_release(async_db)
+        await _await_release(async_db, where="the leader scan")
 
     asyncio.run(scenario())
 
@@ -1119,6 +1231,7 @@ def test_scanner_reports_lease_mode_in_readiness(db_session) -> None:
             )
         )
         await asyncio.wait_for(scan_event.wait(), timeout=2)
+        await _await_scan_succeeded(app)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -1157,6 +1270,7 @@ def test_scanner_defaults_resolve_the_async_engine(async_db, db_session) -> None
             )
         )
         await asyncio.wait_for(scan_event.wait(), timeout=2)
+        await _await_scan_succeeded(app)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

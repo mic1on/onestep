@@ -1,4 +1,3 @@
-import asyncio
 import os
 import shutil
 import tempfile
@@ -207,8 +206,82 @@ class AsyncTestHarness:
     def session(self) -> AsyncSession:
         return self.factory()
 
+    def release_report(self) -> str:
+        """The counters a release failure needs to be locatable in one line."""
+
+        return (
+            f"open_sessions={len(self.open_sessions)}, checkedout={self.checkedout()}, "
+            f"checkouts={self.checkouts}, checkins={self.checkins}"
+        )
+
+    def release_blockers(self) -> tuple[str, ...]:
+        """What still says this harness has not released, if anything.
+
+        ``open_sessions`` is the authoritative probe: a session that was opened
+        and never closed stays listed no matter what the pool counters say.
+
+        The connection counters are checked strictly, with no pending-checkin
+        grace. Measured on this harness: 20 consecutive ``await session.close()``
+        calls left ``checkouts - checkins`` at 0 every time, because the pool
+        emits both events inside the loop during the close. A residual checkout
+        therefore means a close that never completed, not one that is a tick
+        late -- and tolerating one is exactly what used to hide a stranded close
+        (issue #277).
+        """
+
+        blockers = []
+        if self.open_sessions:
+            blockers.append(f"{len(self.open_sessions)} session(s) still open")
+        if self.checkedout() != 0:
+            blockers.append(f"{self.checkedout()} connection(s) still checked out")
+        return tuple(blockers)
+
+    @property
+    def released(self) -> bool:
+        """True when nothing this harness opened is still waiting to close."""
+
+        return not self.release_blockers()
+
+    async def close_stragglers(self) -> list[str]:
+        """Close sessions still open, from the event loop that is running now.
+
+        Only an aiosqlite connection's own loop can close it: awaiting its
+        ``close()`` from a different loop leaves the driver's worker thread
+        writing into a loop that has already gone (``RuntimeError: Event loop is
+        closed``, #277). Callers use this while the leaking scenario's loop is
+        still alive, and report a non-empty result as a test failure rather than
+        repairing it silently.
+        """
+
+        notes = []
+        for session in list(self.open_sessions):
+            try:
+                await session.close()
+            except Exception as exc:  # noqa: BLE001 - reported to the caller
+                notes.append(f"closing a leftover session failed: {exc!r}")
+        return notes
+
     def dispose(self) -> None:
-        asyncio.run(self.engine.dispose())
+        """Report anything still open, then forget the engine.
+
+        ``create_test_async_engine`` uses ``NullPool``, whose ``dispose()`` is a
+        no-op: every connection is closed by the session that checked it out.
+        This used to call ``asyncio.run(self.engine.dispose())`` anyway, which
+        only created a second event loop and closed it again immediately; an
+        aiosqlite worker thread finishing after that wrote its result into the
+        closed loop (#277). Teardown has no loop of its own -- a session can only
+        be closed in the loop that opened it -- so it proves there is nothing
+        left to close, and fails the test when there is.
+        """
+
+        blockers = self.release_blockers()
+        if blockers:
+            raise AssertionError(
+                f"async test database {self.name!r} was not released at teardown: "
+                f"{'; '.join(blockers)} ({self.release_report()}). The scenario that "
+                "opened the session(s) must close them inside its own event loop; "
+                "teardown cannot close an aiosqlite connection from a second loop."
+            )
 
 
 def _tracking_factory(engine, open_sessions):
@@ -223,9 +296,12 @@ def _tracking_factory(engine, open_sessions):
         original_close = session.close
 
         async def close() -> None:
+            # Untrack only once the close has completed. Removing the session
+            # first would make an interrupted close look released, which is the
+            # blind spot that let #277 pass as green.
+            await original_close()
             if session in open_sessions:
                 open_sessions.remove(session)
-            await original_close()
 
         session.close = close  # type: ignore[method-assign]
         open_sessions.append(session)
@@ -328,8 +404,10 @@ def async_test_engine(test_database_name) -> Generator[AsyncTestHarness, None, N
     try:
         yield harness
     finally:
-        harness.dispose()
-        keeper.dispose()
+        try:
+            harness.dispose()
+        finally:
+            keeper.dispose()
 
 
 @pytest.fixture()
@@ -366,8 +444,10 @@ def async_db(test_database_name, monkeypatch) -> Generator[AsyncTestHarness, Non
     try:
         yield harness
     finally:
-        harness.dispose()
-        keeper.dispose()
+        try:
+            harness.dispose()
+        finally:
+            keeper.dispose()
 
 
 _WS_DRAIN_TIMEOUT_S = 10.0

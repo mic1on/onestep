@@ -18,6 +18,7 @@ import ast
 import asyncio
 import inspect
 import os
+import threading
 import typing
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -598,6 +599,184 @@ def test_cancellation_is_not_swallowed(async_db: AsyncTestDatabase) -> None:
         assert task.cancelled() is True
 
     run(scenario())
+
+
+def test_cancellation_during_commit_finishes_it_and_reports_cancellation(
+    async_db: AsyncTestDatabase,
+) -> None:
+    """A cancellation that lands on ``commit`` must not unwind it (#277).
+
+    SQLAlchemy awaits the driver inside a greenlet, so a cancellation can land
+    on the commit's round trip. If it unwinds the commit half-way, the
+    connection is terminated without the pool's checkin ever firing: a real pool
+    loses that slot, and on aiosqlite the worker thread is left writing into a
+    loop that has already closed. A commit is the point of no return, so it has
+    to finish and the cancellation be reported afterwards.
+    """
+
+    baseline = async_db.probe.checkedout()
+    commit_started = asyncio.Event()
+    finish_commit = asyncio.Event()
+
+    async def work_unit() -> None:
+        async with session_scope() as session:
+            await session.execute(
+                _INSERT_SERVICE,
+                {
+                    "id": "55555555-5555-5555-5555-555555555555",
+                    "name": "committed anyway",
+                    "environment": "prod",
+                },
+            )
+            real_commit = session.commit
+
+            async def parked_commit() -> None:
+                commit_started.set()
+                await finish_commit.wait()
+                await real_commit()
+
+            session.commit = parked_commit  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        task = asyncio.create_task(work_unit())
+        await asyncio.wait_for(commit_started.wait(), timeout=2)
+        # The finishing step is parked inside the commit when this arrives.
+        task.cancel()
+        await asyncio.sleep(0.05)
+        finish_commit.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled() is True
+
+    run(scenario())
+
+    assert run(async_db.count_services()) == 1
+    assert async_db.probe.checkedout() == baseline
+    assert async_db.probe.leaked == 0
+
+
+def test_cancellation_during_rollback_finishes_it_and_returns_the_connection(
+    async_db: AsyncTestDatabase,
+) -> None:
+    """A cancellation that lands on ``rollback`` must not abandon it (#277).
+
+    Discarding the work unit's writes is what makes the connection reusable, so
+    the same protection that covers a commit covers a rollback: the step runs to
+    completion and the cancellation is reported afterwards.
+    """
+
+    baseline = async_db.probe.checkedout()
+    rollback_started = asyncio.Event()
+    finish_rollback = asyncio.Event()
+    rolled_back: list[bool] = []
+
+    async def work_unit() -> None:
+        async with session_scope() as session:
+            await session.execute(
+                _INSERT_SERVICE,
+                {
+                    "id": "66666666-6666-6666-6666-666666666666",
+                    "name": "never committed",
+                    "environment": "prod",
+                },
+            )
+            real_rollback = session.rollback
+
+            async def parked_rollback() -> None:
+                rollback_started.set()
+                await finish_rollback.wait()
+                await real_rollback()
+                rolled_back.append(True)
+
+            session.rollback = parked_rollback  # type: ignore[method-assign]
+            raise RuntimeError("body failure")
+
+    async def scenario() -> None:
+        task = asyncio.create_task(work_unit())
+        await asyncio.wait_for(rollback_started.wait(), timeout=2)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        finish_rollback.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled() is True
+
+    run(scenario())
+
+    assert rolled_back == [True]
+    assert async_db.probe.checkedout() == baseline
+    assert async_db.probe.leaked == 0
+    assert run(async_db.count_services()) == 0
+
+
+def test_cancellation_that_lands_on_the_driver_does_not_wedge_the_work_unit(
+    async_db: AsyncTestDatabase,
+) -> None:
+    """#277 itself: a cancel that hits a driver call must still finish.
+
+    aiosqlite serialises every DBAPI call onto one worker thread, so parking
+    that thread makes the cancellation land inside the rollback or the
+    connection reset on return to the pool. That is the window where
+    ``_finalize_fairy`` used to invalidate the connection and re-raise before it
+    emitted the pool checkin: the checkout was never returned, and the worker
+    thread was left writing into a loop that had already closed.
+
+    The unfixed code does not merely fail this test, it wedges the cancelling
+    task, so the wait is bounded and the loop is closed without draining it.
+    """
+
+    baseline = async_db.probe.checkedout()
+    body_running = asyncio.Event()
+    worker_parked = threading.Event()
+    release_worker = threading.Event()
+
+    def park_the_driver() -> None:
+        worker_parked.set()
+        release_worker.wait(5)
+
+    async def work_unit() -> None:
+        async with session_scope() as session:
+            await session.execute(
+                _INSERT_SERVICE,
+                {
+                    "id": "77777777-7777-7777-7777-777777777777",
+                    "name": "interrupted",
+                    "environment": "prod",
+                },
+            )
+            connection = await session.connection()
+            driver = connection.sync_connection.connection.driver_connection
+            driver._tx.put_nowait((None, park_the_driver))
+            body_running.set()
+            await asyncio.sleep(30)
+
+    async def scenario() -> bool:
+        task = asyncio.create_task(work_unit())
+        await asyncio.wait_for(body_running.wait(), timeout=2)
+        while not worker_parked.is_set():
+            await asyncio.sleep(0)
+        # One cancellation lands on the body; the rest arrive while the
+        # finishing step is waiting on the parked driver.
+        for _ in range(4):
+            task.cancel()
+            await asyncio.sleep(0.03)
+        release_worker.set()
+        done, pending = await asyncio.wait({task}, timeout=5)
+        if pending:
+            return False
+        with pytest.raises(asyncio.CancelledError):
+            task.result()
+        return True
+
+    loop = asyncio.new_event_loop()
+    try:
+        finished = loop.run_until_complete(scenario())
+    finally:
+        loop.close()
+
+    assert finished, "the cancelled work unit never finished"
+    assert async_db.probe.checkedout() == baseline
+    assert async_db.probe.leaked == 0
 
 
 def test_session_scope_yields_exactly_one_session_per_work_unit(
