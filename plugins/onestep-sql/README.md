@@ -100,3 +100,9 @@ A new source instance/process starts at zero, and another worker has its own loc
 count; this is a local retry budget, not durable cross-worker execution state. Use tracked
 execution for persistent attempts and leases. Table-queue `claim`/`ack`/`nack` SQL and
 the separate incremental/tracked-execution retry protocols are unchanged.
+
+Regression coverage: `tests/contract/test_table_queue_attempt_lifetime.py` pins the
+process-restart boundary. `scripts/table_queue_attempt_lifetime.py` is a reproducible
+SQLite experiment that records the attempt trajectory, row state, local count, and the
+actual `onestep` / `onestep-sql` module paths; run it against an installed release from a
+neutral working directory to prove which package supplied the result.
