@@ -772,6 +772,20 @@ SYNC_INTERVAL_SECONDS=5 PYTHONPATH=src onestep run example.cli_app:app
 PYTHONPATH=src python3 example/runtime_showcase.py
 ```
 
+The [SQLite crash-recovery example](example/sqlite_crash_recovery/README.md)
+(script lives in a repository checkout, not the pip package) needs the `sqlite`
+extra (`pip install 'onestep[sqlite]'`) and runs from the repo root:
+
+```bash
+uv run --python 3.11 --extra sqlite python example/sqlite_crash_recovery/demo.py
+```
+
+It hard-exits after order 42 commits but before the source cursor is saved,
+then replays order 42 through an idempotent `order_id` upsert and verifies 100
+unique orders, cursor 100, and 101 write attempts. This is a process-crash
+simulation, not physical power loss, general exactly-once delivery, or a SQL
+table-queue retry-counter test.
+
 ## Upgrading
 
 `1.0.0` was a runtime rewrite. If you're coming from `0.5.x`, see
