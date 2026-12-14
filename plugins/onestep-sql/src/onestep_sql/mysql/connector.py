@@ -178,6 +178,7 @@ class MySQLConnector:
         tables: Sequence[str] = (),
         events: Sequence[str] = ("insert", "update", "delete"),
         batch_size: int = 100,
+        max_pending_rows: int = 10000,
         poll_interval_s: float = 1.0,
         state: CursorStore | None = None,
         state_key: str | None = None,
@@ -190,6 +191,7 @@ class MySQLConnector:
             tables=tuple(tables),
             events=tuple(events),
             batch_size=batch_size,
+            max_pending_rows=max_pending_rows,
             poll_interval_s=poll_interval_s,
             state=state or InMemoryCursorStore(),
             state_key=state_key or _default_binlog_state_key(
@@ -478,6 +480,7 @@ class BinlogSource(Source):
         tables: tuple[str, ...],
         events: tuple[str, ...],
         batch_size: int,
+        max_pending_rows: int,
         poll_interval_s: float,
         state: CursorStore,
         state_key: str,
@@ -485,6 +488,8 @@ class BinlogSource(Source):
     ) -> None:
         if server_id <= 0:
             raise ValueError("server_id must be a positive integer")
+        if isinstance(max_pending_rows, bool) or not isinstance(max_pending_rows, int) or max_pending_rows < 1:
+            raise ValueError("max_pending_rows must be a positive integer")
         normalized_events = tuple(_normalize_binlog_event_name(event) for event in events)
         if not normalized_events:
             raise ValueError("events must contain at least one event")
@@ -495,6 +500,7 @@ class BinlogSource(Source):
         self.tables = tables
         self.events = normalized_events
         self.batch_size = batch_size
+        self.max_pending_rows = max_pending_rows
         self.poll_interval_s = poll_interval_s
         self.state = state
         self.state_key = state_key
@@ -504,7 +510,7 @@ class BinlogSource(Source):
         self._committed: _BinlogToken | None = None
         self._buffered: deque[tuple[dict[str, Any], _BinlogToken]] = deque()
         self._pending: deque[_BinlogToken] = deque()
-        self._acked: set[_BinlogToken] = set()
+        self._acked: list[_BinlogToken] = []
         self._retries: deque[tuple[Envelope, _BinlogToken, float]] = deque()
         self._wake_fetch: asyncio.Event | None = None
         self._io_loop: asyncio.AbstractEventLoop | None = None
@@ -514,9 +520,11 @@ class BinlogSource(Source):
         # task and its result so pause/resume cannot discard rows already read.
         self._read_task: asyncio.Task[list[tuple[dict[str, Any], _BinlogToken]]] | None = None
         self._ready: deque[tuple[dict[str, Any], _BinlogToken]] = deque()
+        self._deferred_rows: list[tuple[dict[str, Any], _BinlogToken]] | None = None
         self._fetch_lock: asyncio.Lock | None = None
         self._commit_lock: asyncio.Lock | None = None
         self._commit_loop: asyncio.AbstractEventLoop | None = None
+        self._pending_full = False
 
     async def open(self) -> None:
         if self._loaded:
@@ -540,16 +548,36 @@ class BinlogSource(Source):
                 return []
             await self.open()
             limit = max(1, min(limit, self.batch_size))
-            # A future retry keeps its checkpoint barrier, but does not prevent
-            # reading later events. Only a retry that is due takes priority.
-            while not self._ready and not any(ready_at <= time.monotonic() for _, _, ready_at in self._retries):
+
+            def has_due_retry() -> bool:
+                return any(ready_at <= time.monotonic() for _, _, ready_at in self._retries)
+
+            while True:
                 if self._closing:
                     return []
+                capacity = max(0, self.max_pending_rows - len(self._pending))
+                if has_due_retry():
+                    break
+                if self._deferred_rows is not None:
+                    if not capacity:
+                        self._log_pending_full()
+                        return []
+                    self._ready.extend(self._deferred_rows)
+                    self._deferred_rows = None
+                if self._ready:
+                    if capacity:
+                        break
+                    self._log_pending_full()
+                    return []
                 if self._read_task is None:
+                    if not capacity:
+                        self._log_pending_full()
+                        return []
                     self._read_task = asyncio.create_task(asyncio.to_thread(self._fetch_sync, limit))
                     # A stopped source may never fetch again. Retrieve errors to
                     # avoid unobserved-task warnings without consuming its result.
                     self._read_task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+
                 wake_fetch.clear()
                 retry_ready = asyncio.create_task(wake_fetch.wait())
                 try:
@@ -568,8 +596,11 @@ class BinlogSource(Source):
                     retry_ready.cancel()
                 if self._closing:
                     return []
+                if has_due_retry():
+                    break
                 if not self._read_task.done():
                     continue
+
                 read_task, self._read_task = self._read_task, None
                 try:
                     rows = read_task.result()
@@ -584,7 +615,6 @@ class BinlogSource(Source):
                     if connector_error is None:
                         raise
                     raise connector_error from exc
-                self._ready.extend(rows)
                 if not rows:
                     if not self.blocking or self._retries:
                         break
@@ -592,7 +622,17 @@ class BinlogSource(Source):
                         await asyncio.wait_for(wake_fetch.wait(), timeout=max(0.01, self.poll_interval_s))
                     except asyncio.TimeoutError:
                         pass
+                    continue
+                if capacity:
+                    self._ready.extend(rows)
+                else:
+                    # Retain a completed read while the pending window is full.
+                    # It enters _ready on the next fetch after capacity frees.
+                    self._deferred_rows = rows
+                    self._log_pending_full()
+                    return []
 
+            self._log_pending_available()
             if self._retries:
                 deliveries: list[Delivery] = []
                 now = time.monotonic()
@@ -605,13 +645,41 @@ class BinlogSource(Source):
                 if deliveries:
                     return deliveries
 
+            capacity = max(0, self.max_pending_rows - len(self._pending))
             deliveries = []
-            while self._ready and len(deliveries) < limit:
+            while self._ready and len(deliveries) < min(limit, capacity):
                 payload, token = self._ready.popleft()
                 self._pending.append(token)
                 envelope = Envelope(body=payload, meta={"source": "mysql_binlog", "binlog": dict(payload["binlog"])})
                 deliveries.append(BinlogDelivery(self, envelope, token))
             return deliveries
+
+    def _log_pending_full(self) -> None:
+        if self._pending_full:
+            return
+        logger.warning(
+            "mysql binlog pending window full",
+            extra={
+                "event": "mysql_binlog_pending_full",
+                "source": self.name,
+                "state_key": self.state_key,
+                "max_pending_rows": self.max_pending_rows,
+            },
+        )
+        self._pending_full = True
+
+    def _log_pending_available(self) -> None:
+        if not self._pending_full:
+            return
+        logger.info(
+            "mysql binlog pending window available",
+            extra={
+                "event": "mysql_binlog_pending_available",
+                "source": self.name,
+                "state_key": self.state_key,
+            },
+        )
+        self._pending_full = False
 
     async def close(self) -> None:
         fetch_lock, wake_fetch = self._runtime_io()
@@ -635,9 +703,11 @@ class BinlogSource(Source):
                 self._stream = None
                 self._buffered.clear()
                 self._ready.clear()
+                self._deferred_rows = None
                 self._retries.clear()
                 self._pending.clear()
                 self._acked.clear()
+                self._pending_full = False
                 self._committed = None
                 self._loaded = False
             self._closing = False
@@ -646,25 +716,35 @@ class BinlogSource(Source):
         async with self._runtime_commit_lock():
             if token not in self._pending:
                 return
-            acknowledged = self._acked | {token}
+            acked_before = list(self._acked)
+            if not any(acked is token for acked in self._acked):
+                self._acked.append(token)
             prefix: list[_BinlogToken] = []
             complete_count = 0
             for pending in self._pending:
-                if pending not in acknowledged:
+                if not any(acked is pending for acked in self._acked):
                     break
                 prefix.append(pending)
                 if pending.row + 1 == pending.rows:
                     complete_count = len(prefix)
+            try:
+                if complete_count:
+                    advanced = prefix[complete_count - 1]
+                    # Keep both the barrier and committed position intact on errors
+                    # or cancellation; even a save with an ambiguous result is safe
+                    # to repeat. Never checkpoint part of a multi-row event.
+                    await self.state.save(self.state_key, {"file": advanced.file, "pos": advanced.pos})
+            except BaseException:
+                self._acked[:] = acked_before
+                raise
             if complete_count:
-                advanced = prefix[complete_count - 1]
-                # Keep both the barrier and committed position intact on errors
-                # or cancellation; even a save with an ambiguous result is safe
-                # to repeat. Never checkpoint part of a multi-row event.
-                await self.state.save(self.state_key, {"file": advanced.file, "pos": advanced.pos})
                 self._committed = advanced
                 for _ in range(complete_count):
-                    acknowledged.discard(self._pending.popleft())
-            self._acked = acknowledged
+                    popped = self._pending.popleft()
+                    self._acked.remove(popped)
+            if len(self._pending) < self.max_pending_rows:
+                _, wake_fetch = self._runtime_io()
+                wake_fetch.set()
 
     def _fetch_sync(self, limit: int) -> list[tuple[dict[str, Any], _BinlogToken]]:
         stream = self._ensure_stream()
