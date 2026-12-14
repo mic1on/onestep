@@ -84,6 +84,38 @@ Multi-sink fan-out is not transactional. If an earlier sink succeeds and a
 later sink fails, the earlier send is not rolled back. A retry may send to the
 earlier sink again.
 
+## SQL Table-Queue Attempt Counters
+
+`Envelope.attempts` is zero-based. SQL table-queue sources (MySQL,
+PostgreSQL, and SQLite through `onestep-sql`) keep the counter per source
+instance, keyed by the row key. It is not a database column and it is not
+shared between workers or processes.
+
+- `retry()` increments the count before applying the configured `nack` update.
+- `release_unstarted()` applies `nack` without incrementing.
+- `ack()` and `complete()` clear the count.
+- Terminal `fail()` applies `nack`. If the row still matches `where`, the same
+  source instance reclaims it with the exhausted count, so it continues down
+  the failure/DLQ path instead of getting a fresh budget. If the terminal
+  `nack` makes the row ineligible, the row is not reclaimed and the local count
+  is dropped.
+- A new source instance, worker, or process starts at zero even when it reads
+  the same requeued row from the same database. `MaxAttempts` is therefore a
+  per-process retry budget for this source type, not durable cross-worker
+  execution state. Use tracked execution when attempts and leases must survive
+  ownership changes.
+
+`incremental` sources are a separate contract: their retry rows and counts are
+in memory, while the durable cursor is persisted, so a restart replays from
+the persisted cursor with counts reset. Tracked execution is the durable
+execution path: attempts and leases live in the execution and attempt tables.
+
+The same-process and restart boundaries are pinned by
+`tests/contract/test_table_queue_attempt_lifetime.py` and the reproducible
+`scripts/table_queue_attempt_lifetime.py` experiment. The experiment runs on
+temporary SQLite; MySQL and PostgreSQL share the source implementation but are
+not live-tested by that script.
+
 ## Failure Semantics
 
 - Handler, predicate, hook, sink, and timeout failures enter the task
