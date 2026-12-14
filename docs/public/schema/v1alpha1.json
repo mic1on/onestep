@@ -1192,6 +1192,10 @@
             "delete"
           ]
         },
+        "max_pending_rows": {
+          "type": "integer",
+          "default": 10000
+        },
         "poll_interval_s": {
           "type": "number",
           "default": 1.0

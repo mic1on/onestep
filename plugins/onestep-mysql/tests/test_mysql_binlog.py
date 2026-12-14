@@ -9,6 +9,7 @@ from onestep_mysql import MySQLConnector, connector
 from onestep_mysql.connector import _binlog_payload, _BinlogToken
 
 from onestep.state import InMemoryCursorStore
+from onestep_sql.mysql import connector as sql_connector
 
 
 class FailOnceStore(InMemoryCursorStore):
@@ -250,6 +251,133 @@ def test_mysql_binlog_retry_waits_for_every_row_in_event() -> None:
         assert await state.load("cdc") == {"file": "mysql-bin.000001", "pos": 100}
         await second.ack()
         assert await state.load("cdc") == {"file": "mysql-bin.000001", "pos": 120}
+        await db.close()
+
+    asyncio.run(scenario())
+
+
+async def _make_bounded_source(state, monkeypatch, *, max_pending_rows=3, **options):
+    db = MySQLConnector("sqlite:///:memory:")
+    monkeypatch.setattr(sql_connector.time, "monotonic", lambda: 1000.0)
+    await state.save("cdc", {"file": "mysql-bin.000001", "pos": 100})
+    source = db.binlog(
+        server_id=18491,
+        state=state,
+        state_key="cdc",
+        max_pending_rows=max_pending_rows,
+        **options,
+    )
+    return db, source
+
+
+def test_mysql_binlog_pending_limit_stops_reading_and_delivering(monkeypatch) -> None:
+    async def scenario() -> None:
+        db, source = await _make_bounded_source(InMemoryCursorStore(), monkeypatch)
+        rows = _binlog_rows(*((index, 100 + index, 0, 1) for index in range(12)))
+        read_calls = 0
+
+        def fetch_sync(limit):
+            nonlocal read_calls
+            read_calls += 1
+            return [rows.popleft() for _ in range(min(limit, len(rows)))]
+
+        source._fetch_sync = fetch_sync
+        batch = await source.fetch(3)
+        assert len(batch) == 3
+        await batch[0].retry(delay_s=3600)
+
+        for _ in range(3):
+            assert await source.fetch(3) == []
+            assert len(source._pending) == 3
+            assert not source._ready
+            assert not source._buffered
+        assert read_calls == 1
+
+        monkeypatch.setattr(sql_connector.time, "monotonic", lambda: 4600.0)
+        replayed, = await source.fetch(1)
+        assert replayed.payload["id"] == 0
+        await replayed.ack()
+        assert len(source._pending) == 2
+        await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_mysql_binlog_due_retry_is_delivered_when_full(monkeypatch) -> None:
+    async def scenario() -> None:
+        db, source = await _make_bounded_source(InMemoryCursorStore(), monkeypatch)
+        rows = _binlog_rows(*((index, 100 + index, 0, 1) for index in range(6)))
+        source._fetch_sync = lambda limit: [rows.popleft() for _ in range(min(limit, len(rows)))]
+        batch = await source.fetch(3)
+        await batch[0].retry(delay_s=10)
+        assert await source.fetch(3) == []
+        monkeypatch.setattr(sql_connector.time, "monotonic", lambda: 1010.0)
+        replayed, = await source.fetch(1)
+        assert replayed.payload["id"] == 0
+        await replayed.ack()
+        assert len(source._pending) == 2
+        await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_mysql_binlog_ack_wakes_full_fetch(monkeypatch) -> None:
+    async def scenario() -> None:
+        db, source = await _make_bounded_source(InMemoryCursorStore(), monkeypatch)
+        rows = _binlog_rows(*((index, 100 + index, 0, 1) for index in range(6)))
+        source._fetch_sync = lambda limit: [rows.popleft() for _ in range(min(limit, len(rows)))]
+        batch = await source.fetch(3)
+        await batch[0].retry(delay_s=3600)
+        assert await source.fetch(3) == []
+        delivered = await source.fetch(3)
+        assert delivered == []
+        fetching = asyncio.create_task(source.fetch(3))
+        await asyncio.sleep(0)
+        await batch[1].ack()
+        blocked = await asyncio.wait_for(fetching, timeout=1)
+        assert blocked == []
+        assert len(source._pending) == 3
+        await batch[1].ack()
+        await batch[2].ack()
+        await source.fetch(3)
+        assert len(source._pending) == 3
+        await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_mysql_binlog_multirow_boundary_does_not_half_checkpoint(monkeypatch) -> None:
+    async def scenario() -> None:
+        db, source = await _make_bounded_source(InMemoryCursorStore(), monkeypatch)
+        rows = _binlog_rows(
+            (0, 100, 0, 2),
+            (1, 100, 1, 2),
+            (2, 200, 0, 1),
+            (3, 300, 0, 1),
+        )
+        source._fetch_sync = lambda limit: [rows.popleft() for _ in range(min(limit, len(rows)))]
+        batch = await source.fetch(3)
+        await batch[0].ack()
+        assert await source.state.load("cdc") == {"file": "mysql-bin.000001", "pos": 100}
+        assert len(source._pending) == 3
+        await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_mysql_binlog_ack_keeps_acked_set_identity(monkeypatch) -> None:
+    async def scenario() -> None:
+        db, source = await _make_bounded_source(InMemoryCursorStore(), monkeypatch)
+        rows = _binlog_rows(*((index, 100 + index, 0, 1) for index in range(3)))
+        source._fetch_sync = lambda limit: [rows.popleft() for _ in range(min(limit, len(rows)))]
+        batch = await source.fetch(3)
+        acked = source._acked
+        await batch[0].ack()
+        assert source._acked is acked
+        await batch[1].ack()
+        assert source._acked is acked
+        await batch[2].ack()
+        assert source._acked is acked
         await db.close()
 
     asyncio.run(scenario())

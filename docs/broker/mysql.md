@@ -399,6 +399,13 @@ resources:
     connector: db
     table: "sync_cursor"
 
+  orders_cdc:
+    type: mysql_binlog
+    connector: db
+    server_id: 18491
+    tables: ["orders"]
+    max_pending_rows: 10000
+
 tasks:
   - name: process_orders
     source: order_queue
@@ -515,6 +522,8 @@ follow_records:
 - `retry()` 将原记录放入本地重投队列，保留游标屏障，并将 `Envelope.attempts` 加一。
   `MaxAttempts` 因而能到达终态；重试延迟只控制再次投递的时间，不阻塞结算调用或后续记录的读取。
   后续记录可以先处理并确认，但持久游标不会越过尚未完成的重试记录；到期的重试优先投递。
+  未到期重试期间后续事件会继续投递，直到未确认记录达到 `max_pending_rows`（默认 10000），
+  达到后 source 暂停读取（背压），直到有 ack 或重试到期。
 - `release_unstarted()` 重投未启动的记录，不增加尝试次数。
 - 终态 `fail()` 完成该行的结算。配置了死信输出时，运行时先成功写入死信，再推进游标；
   未配置死信时，终态失败表示丢弃该记录。需要保留失败数据的任务应配置死信输出。
