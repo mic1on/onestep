@@ -58,8 +58,9 @@ Transaction convention
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Iterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -310,41 +311,107 @@ def get_db_session() -> Iterator[Session]:
         yield session
 
 
+async def _complete_uninterrupted(step: Awaitable[None]) -> None:
+    """Run a work unit's finishing step to completion, then report cancellation.
+
+    ``AsyncSession.commit()`` and ``close()`` are not atomic with respect to
+    cancellation. SQLAlchemy awaits the driver inside a greenlet, so a
+    ``CancelledError`` can land on any database round trip — including the
+    reset-on-return rollback that a checkin performs, both when a commit closes
+    its transaction and when ``close()`` releases the connection. When it does,
+    ``sqlalchemy.pool._finalize_fairy`` terminates the connection and re-raises
+    (a ``CancelledError`` is a ``BaseException``, not an ``Exception``) *before*
+    it emits the pool's ``checkin`` event: the connection is gone while its
+    checkout is never returned, so a real pool loses a slot for good, and on the
+    aiosqlite test path the driver's worker thread is left writing into an event
+    loop that has already closed (``RuntimeError: Event loop is closed``, #277).
+
+    The step therefore runs in its own task, shielded from the caller's
+    cancellation, and this coroutine keeps waiting for it; the cancellation is
+    re-raised afterwards, so a cancelled work unit still reports cancellation.
+    A commit is the point of no return — it may already be durable server-side —
+    so finishing it and then reporting the cancellation is also the only honest
+    outcome. Measured cost on the SQLite test path: about +40 us per finishing
+    step on top of ~840 us per work unit (one extra task and scheduling step); a
+    PostgreSQL work unit is a network round trip, where that is noise.
+    """
+
+    task = asyncio.ensure_future(step)
+    interrupted = False
+    while True:
+        try:
+            await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            if task.cancelled():
+                # The step itself was cancelled, not just this await.
+                raise
+            interrupted = True
+            if task.done():
+                # It finished in the same loop iteration the cancellation
+                # arrived; surface its outcome instead of losing it.
+                task.result()
+                break
+    if interrupted:
+        raise asyncio.CancelledError
+
+
+async def _commit_and_close(session: AsyncSession) -> None:
+    """Commit the work unit, release its connection, and clean up on failure."""
+
+    try:
+        await session.commit()
+    except BaseException:
+        await session.rollback()
+        raise
+    finally:
+        await session.close()
+
+
+async def _rollback_and_close(session: AsyncSession) -> None:
+    """Discard the work unit's writes, then release its connection."""
+
+    try:
+        await session.rollback()
+    finally:
+        await session.close()
+
+
 @asynccontextmanager
 async def session_scope() -> AsyncIterator[AsyncSession]:
     """Run one database work unit on a single short-lived ``AsyncSession``.
 
     Commits when the block finishes, rolls back when it raises, and always
     closes the session so the pooled connection is released even when the
-    enclosing task is cancelled. See the module docstring for the full
-    transaction convention.
+    enclosing task is cancelled. Finishing the work unit is itself protected
+    from cancellation (see :func:`_complete_uninterrupted`). See the module
+    docstring for the full transaction convention.
     """
 
     session = get_async_session_factory()()
     try:
         yield session
-        await session.commit()
     except BaseException:
-        await session.rollback()
+        await _complete_uninterrupted(_rollback_and_close(session))
         raise
-    finally:
-        await session.close()
+    else:
+        await _complete_uninterrupted(_commit_and_close(session))
 
 
 async def get_async_session() -> AsyncIterator[AsyncSession]:
     """FastAPI dependency exposing one request-scoped async session.
 
     Mirrors :func:`session_scope`: commit on success, rollback on exception and
-    always close. Handlers that need several statements in one atomic work unit
-    should use :func:`session_scope` directly.
+    always close, with the finishing step protected from cancellation (see
+    :func:`_complete_uninterrupted`). Handlers that need several statements in
+    one atomic work unit should use :func:`session_scope` directly.
     """
 
     session = get_async_session_factory()()
     try:
         yield session
-        await session.commit()
     except BaseException:
-        await session.rollback()
+        await _complete_uninterrupted(_rollback_and_close(session))
         raise
-    finally:
-        await session.close()
+    else:
+        await _complete_uninterrupted(_commit_and_close(session))

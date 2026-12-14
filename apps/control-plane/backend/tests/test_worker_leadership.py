@@ -24,6 +24,22 @@ async def _yield_once(_: float) -> None:
     await asyncio.sleep(0)
 
 
+async def _await_success(state, *, timeout_s: float = 1.0) -> None:
+    """Wait until the worker recorded a successful run before cancelling it.
+
+    Cancelling the moment the run *body* signals says nothing about whether the
+    work unit finished: the success marker is set only after the worker's
+    ``session_scope`` has committed and closed, and closing always yields to the
+    event loop at least once.
+    """
+
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while state.last_success_at is None:
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError(f"no successful run recorded within {timeout_s}s")
+        await asyncio.sleep(0.01)
+
+
 async def _wait_until(predicate, *, timeout_s: float = 1.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout_s
     while not predicate():
@@ -130,11 +146,12 @@ def test_notification_scanner_runs_in_local_mode() -> None:
         app.state.background_task_refs[NOTIFICATION_MISSED_START_SCANNER_NAME] = task
 
         await asyncio.wait_for(scan_event.wait(), timeout=1)
+        state = app.state.background_task_states[NOTIFICATION_MISSED_START_SCANNER_NAME]
+        await _await_success(state)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        state = app.state.background_task_states[NOTIFICATION_MISSED_START_SCANNER_NAME]
         assert scan_count >= 1
         assert state.leadership_mode == "local"
         assert state.leadership_status == "leader"
