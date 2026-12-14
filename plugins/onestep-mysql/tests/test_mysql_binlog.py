@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import deque
 from types import SimpleNamespace
 
@@ -54,8 +55,8 @@ def test_mysql_binlog_cursor_advances_in_order() -> None:
         )
         first = _BinlogToken(file="mysql-bin.000001", pos=120, row=0)
         second = _BinlogToken(file="mysql-bin.000001", pos=240, row=0)
-        source._pending.append(first)
-        source._pending.append(second)
+        source._track_pending(first)
+        source._track_pending(second)
 
         await source.ack_token(second)
         assert await state.load("orders-cdc") is None
@@ -78,8 +79,8 @@ def test_mysql_binlog_cursor_waits_for_all_rows_in_same_event() -> None:
         )
         first = _BinlogToken(file="mysql-bin.000001", pos=120, row=0, rows=2)
         second = _BinlogToken(file="mysql-bin.000001", pos=120, row=1, rows=2)
-        source._pending.append(first)
-        source._pending.append(second)
+        source._track_pending(first)
+        source._track_pending(second)
 
         await source.ack_token(first)
         assert await state.load("multi-row") is None
@@ -378,6 +379,73 @@ def test_mysql_binlog_ack_keeps_acked_set_identity(monkeypatch) -> None:
         assert source._acked is acked
         await batch[2].ack()
         assert source._acked is acked
+        await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_mysql_binlog_ack_uses_token_identity_not_value_equality(monkeypatch) -> None:
+    async def scenario() -> None:
+        db, source = await _make_bounded_source(InMemoryCursorStore(), monkeypatch)
+        first = _BinlogToken(file="mysql-bin.000001", pos=120, row=0, rows=1)
+        duplicate = _BinlogToken(file="mysql-bin.000001", pos=120, row=0, rows=1)
+        assert first == duplicate and first is not duplicate
+        source._track_pending(first)
+        source._track_pending(duplicate)
+
+        await source.ack_token(duplicate)
+        assert await source.state.load("cdc") == {"file": "mysql-bin.000001", "pos": 100}
+
+        await source.ack_token(first)
+        assert await source.state.load("cdc") == {"file": "mysql-bin.000001", "pos": 120}
+        await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_mysql_binlog_full_window_ack_is_not_quadratic(monkeypatch) -> None:
+    async def scenario() -> None:
+        cap = 10_000
+        db, source = await _make_bounded_source(
+            InMemoryCursorStore(), monkeypatch, max_pending_rows=cap, batch_size=cap
+        )
+        rows = deque(
+            (
+                {"id": index, "binlog": {"file": "mysql-bin.000001", "pos": 100 + index}},
+                _BinlogToken("mysql-bin.000001", 100 + index, row=0, rows=1),
+            )
+            for index in range(cap)
+        )
+        source._fetch_sync = lambda limit: [rows.popleft() for _ in range(min(limit, len(rows)))]
+        batch = await source.fetch(cap)
+        await batch[0].retry(delay_s=3600)
+
+        started = time.perf_counter()
+        for delivery in reversed(batch[1:]):
+            await delivery.ack()
+        elapsed = time.perf_counter() - started
+
+        assert len(source._pending) == cap
+        assert elapsed < 1.5
+        await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_mysql_binlog_close_clears_backpressure_state(monkeypatch) -> None:
+    async def scenario() -> None:
+        db, source = await _make_bounded_source(InMemoryCursorStore(), monkeypatch)
+        token = _BinlogToken(file="mysql-bin.000001", pos=999, row=0, rows=1)
+        source._deferred_rows = [({"id": 999}, token)]
+        source._pending_full = True
+        await source.close()
+
+        assert source._deferred_rows is None
+        assert source._pending_full is False
+        assert not source._pending_ids
+        assert not source._acked
+        source._fetch_sync = lambda limit: []
+        assert await source.fetch(3) == []
         await db.close()
 
     asyncio.run(scenario())

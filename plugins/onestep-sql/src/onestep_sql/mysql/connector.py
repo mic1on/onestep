@@ -510,7 +510,10 @@ class BinlogSource(Source):
         self._committed: _BinlogToken | None = None
         self._buffered: deque[tuple[dict[str, Any], _BinlogToken]] = deque()
         self._pending: deque[_BinlogToken] = deque()
-        self._acked: list[_BinlogToken] = []
+        # Replays can produce distinct tokens with equal (file, pos, row, rows);
+        # keep identity indexes so equal-but-different tokens stay distinct.
+        self._pending_ids: set[int] = set()
+        self._acked: dict[int, _BinlogToken] = {}
         self._retries: deque[tuple[Envelope, _BinlogToken, float]] = deque()
         self._wake_fetch: asyncio.Event | None = None
         self._io_loop: asyncio.AbstractEventLoop | None = None
@@ -649,7 +652,7 @@ class BinlogSource(Source):
             deliveries = []
             while self._ready and len(deliveries) < min(limit, capacity):
                 payload, token = self._ready.popleft()
-                self._pending.append(token)
+                self._track_pending(token)
                 envelope = Envelope(body=payload, meta={"source": "mysql_binlog", "binlog": dict(payload["binlog"])})
                 deliveries.append(BinlogDelivery(self, envelope, token))
             return deliveries
@@ -706,6 +709,7 @@ class BinlogSource(Source):
                 self._deferred_rows = None
                 self._retries.clear()
                 self._pending.clear()
+                self._pending_ids.clear()
                 self._acked.clear()
                 self._pending_full = False
                 self._committed = None
@@ -714,15 +718,16 @@ class BinlogSource(Source):
 
     async def ack_token(self, token: _BinlogToken) -> None:
         async with self._runtime_commit_lock():
-            if token not in self._pending:
+            token_id = id(token)
+            if token_id not in self._pending_ids:
                 return
-            acked_before = list(self._acked)
-            if not any(acked is token for acked in self._acked):
-                self._acked.append(token)
+            newly_acked = token_id not in self._acked
+            if newly_acked:
+                self._acked[token_id] = token
             prefix: list[_BinlogToken] = []
             complete_count = 0
             for pending in self._pending:
-                if not any(acked is pending for acked in self._acked):
+                if id(pending) not in self._acked:
                     break
                 prefix.append(pending)
                 if pending.row + 1 == pending.rows:
@@ -735,16 +740,22 @@ class BinlogSource(Source):
                     # to repeat. Never checkpoint part of a multi-row event.
                     await self.state.save(self.state_key, {"file": advanced.file, "pos": advanced.pos})
             except BaseException:
-                self._acked[:] = acked_before
+                if newly_acked:
+                    self._acked.pop(token_id, None)
                 raise
             if complete_count:
                 self._committed = advanced
                 for _ in range(complete_count):
                     popped = self._pending.popleft()
-                    self._acked.remove(popped)
+                    self._pending_ids.discard(id(popped))
+                    self._acked.pop(id(popped), None)
             if len(self._pending) < self.max_pending_rows:
                 _, wake_fetch = self._runtime_io()
                 wake_fetch.set()
+
+    def _track_pending(self, token: _BinlogToken) -> None:
+        self._pending.append(token)
+        self._pending_ids.add(id(token))
 
     def _fetch_sync(self, limit: int) -> list[tuple[dict[str, Any], _BinlogToken]]:
         stream = self._ensure_stream()
