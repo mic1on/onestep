@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from onestep_control_plane_api.api.agent_connection_registry import agent_connection_registry
+from onestep_control_plane_api.api.constants import MAX_TASK_EVENT_OFFSET
 from onestep_control_plane_api.auth.service import LocalAuthService
 from onestep_control_plane_api.core.settings import settings
 from onestep_control_plane_api.db.models import (
@@ -4112,6 +4113,28 @@ def test_list_service_task_events_merges_runtime_events_and_control_commands(
         params={"environment": "prod", "kind": "unknown"},
     )
     assert invalid.status_code == 422
+
+
+def test_list_service_task_events_rejects_an_offset_past_the_cap(client, db_session) -> None:
+    service = seed_service(db_session, name="billing-sync", environment="prod")
+    seed_instance(
+        db_session,
+        service,
+        node_name="vm-online",
+        status="ok",
+        last_seen_at=datetime.now(UTC) - timedelta(seconds=10),
+    )
+    db_session.commit()
+
+    response = client.get(
+        "/api/v1/services/billing-sync/tasks/sync_users/events",
+        params={
+            "environment": "prod",
+            "offset": MAX_TASK_EVENT_OFFSET + 1,
+        },
+    )
+
+    assert response.status_code == 422
 
 
 def test_task_event_history_returns_display_source_label_for_sqs_url(client, db_session) -> None:

@@ -6,6 +6,11 @@ DEFAULT_RECENT_EVENT_LIMIT = 10
 MAX_RECENT_EVENT_LIMIT = 50
 DEFAULT_TASK_ACTIVITY_LIMIT = 20
 MAX_TASK_ACTIVITY_LIMIT = 100
+# Task event history (runtime events UNION ALL control commands) paginates with
+# LIMIT/OFFSET in SQL. Each request must walk the merged key set up to `offset`,
+# so an unbounded offset is an unbounded scan; the console shows 20 rows a page,
+# which makes 10 000 rows (500 pages) unreachable in normal use.
+MAX_TASK_EVENT_OFFSET = 10_000
 HEALTH_STATUS_VALUES = ("ok", "degraded", "error", "starting", "unknown")
 TASK_EVENT_KIND_VALUES = (
     "started",
