@@ -21,6 +21,7 @@ from onestep_control_plane_api.api.constants import (
     MAX_PAGE_LIMIT,
     MAX_RECENT_EVENT_LIMIT,
     MAX_TASK_ACTIVITY_LIMIT,
+    MAX_TASK_EVENT_OFFSET,
 )
 from onestep_control_plane_api.api.query_support import (
     augment_service_summary_from_tasks,
@@ -590,7 +591,7 @@ def list_service_task_events(
     lookback_minutes: int = Query(default=DEFAULT_LOOKBACK_MINUTES, ge=1, le=MAX_LOOKBACK_MINUTES),
     kind: list[TaskEventHistoryKind] = Query(default=[]),
     limit: int = Query(default=DEFAULT_TASK_ACTIVITY_LIMIT, ge=1, le=MAX_TASK_ACTIVITY_LIMIT),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=MAX_TASK_EVENT_OFFSET),
     db: Session = Depends(get_db_session),
 ) -> TaskEventHistoryListResponse:
     service = get_service_or_404(db, service_name=service_name, environment=environment)

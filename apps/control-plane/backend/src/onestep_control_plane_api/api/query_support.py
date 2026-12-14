@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, func, literal, select
 from sqlalchemy.orm import Session
 
 from onestep_control_plane_api.api.agent_command_service import expire_stale_commands
@@ -1303,12 +1303,27 @@ def build_task_event_history_items(
     limit: int,
     offset: int,
 ) -> tuple[list[TaskEventHistoryItem], int]:
+    """One page of a service task's merged runtime-event / control-command history.
+
+    Paging happens in SQL: both sources contribute ``(occurred_at, sort_id)``
+    keys through ``UNION ALL``, the merged key set is ordered and limited, and
+    only the rows behind that page are loaded. ``sort_id`` is the item id
+    (``runtime:<event_id>`` / ``command:<command_id>``), so the ordering key is
+    exactly ``(occurred_at, id) DESC`` — the key the Python-side sort used. At
+    equal timestamps ``runtime:`` still sorts before ``command:`` because ``r``
+    sorts after ``c`` under the descending order; that is pre-existing behaviour.
+
+    ``total`` stays the exact number of matching rows, computed by one
+    ``COUNT(*)`` per source.
+    """
     selected_kinds = set(kinds)
     runtime_kinds = selected_kinds.intersection(TASK_EVENT_HISTORY_RUNTIME_KINDS)
     command_kinds = selected_kinds.intersection(TASK_EVENT_HISTORY_COMMAND_KINDS)
+    include_runtime = not selected_kinds or bool(runtime_kinds)
+    include_commands = not selected_kinds or bool(command_kinds)
 
-    runtime_events: Sequence[TaskEvent] = []
-    if not selected_kinds or runtime_kinds:
+    runtime_filters: list[Any] = []
+    if include_runtime:
         runtime_filters = [
             TaskEvent.service_id == service_id,
             TaskEvent.task_name == task_name,
@@ -1316,7 +1331,6 @@ def build_task_event_history_items(
         ]
         if runtime_kinds:
             runtime_filters.append(TaskEvent.kind.in_(runtime_kinds))
-        runtime_events = db.scalars(select(TaskEvent).where(*runtime_filters)).all()
 
     command_time = func.coalesce(
         AgentCommand.finished_at,
@@ -1324,28 +1338,104 @@ def build_task_event_history_items(
         AgentCommand.dispatched_at,
         AgentCommand.created_at,
     )
-    commands: Sequence[AgentCommand] = []
-    if not selected_kinds or command_kinds:
+    command_filters: list[Any] = []
+    if include_commands:
+        # The command side's task_name lives inside args_json. It has to be a
+        # SQL predicate, not a Python filter after the fact: paging in SQL means
+        # LIMIT is applied before any row reaches Python, so filtering later
+        # would shorten the page and mis-state `total`.
         command_filters = [
             AgentCommand.service_id == service_id,
             AgentCommand.kind.in_(command_kinds or TASK_EVENT_HISTORY_COMMAND_KINDS),
             command_time >= lookback_started_at,
+            AgentCommand.args_json["task_name"].as_string() == task_name,
         ]
-        commands = db.scalars(select(AgentCommand).where(*command_filters)).all()
 
-    history_items = [
-        build_task_runtime_history_item(event)
-        for event in runtime_events
-    ]
-    for command in commands:
-        command_task_name = command.args_json.get("task_name")
-        if command_task_name != task_name:
-            continue
-        history_items.append(build_task_command_history_item(command, task_name=task_name))
+    total = 0
+    if include_runtime:
+        total += db.scalar(select(func.count()).select_from(TaskEvent).where(*runtime_filters)) or 0
+    if include_commands:
+        total += (
+            db.scalar(select(func.count()).select_from(AgentCommand).where(*command_filters)) or 0
+        )
 
-    history_items.sort(key=lambda item: (item.occurred_at, item.id), reverse=True)
-    total = len(history_items)
-    return history_items[offset : offset + limit], total
+    key_selects = []
+    if include_runtime:
+        key_selects.append(
+            select(
+                TaskEvent.occurred_at.label("occurred_at"),
+                (literal("runtime:") + TaskEvent.event_id).label("sort_id"),
+            ).where(*runtime_filters)
+        )
+    if include_commands:
+        key_selects.append(
+            select(
+                command_time.label("occurred_at"),
+                (literal("command:") + AgentCommand.command_id).label("sort_id"),
+            ).where(*command_filters)
+        )
+    if not key_selects:
+        return [], total
+
+    key_set = (
+        key_selects[0] if len(key_selects) == 1 else key_selects[0].union_all(*key_selects[1:])
+    ).subquery()
+    sort_id_column = key_set.c.sort_id
+    if db.get_bind().dialect.name == "postgresql":
+        # SQLite's default BINARY collation already compares bytes, matching
+        # Python's str ordering for ASCII ids. PostgreSQL databases are usually
+        # created with a locale-aware collation, so pin "C" to keep the same
+        # cross-source order at equal timestamps.
+        sort_id_column = sort_id_column.collate("C")
+    page_sort_ids = list(
+        db.scalars(
+            select(key_set.c.sort_id)
+            .order_by(key_set.c.occurred_at.desc(), sort_id_column.desc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+    )
+    if not page_sort_ids:
+        return [], total
+
+    runtime_event_ids: list[str] = []
+    command_ids: list[str] = []
+    for sort_id in page_sort_ids:
+        source, _, identifier = sort_id.partition(":")
+        if source == "runtime":
+            runtime_event_ids.append(identifier)
+        else:
+            command_ids.append(identifier)
+
+    runtime_events_by_id: dict[str, TaskEvent] = {}
+    if runtime_event_ids:
+        runtime_events_by_id = {
+            event.event_id: event
+            for event in db.scalars(
+                select(TaskEvent).where(TaskEvent.event_id.in_(runtime_event_ids))
+            ).all()
+        }
+    commands_by_id: dict[str, AgentCommand] = {}
+    if command_ids:
+        commands_by_id = {
+            command.command_id: command
+            for command in db.scalars(
+                select(AgentCommand).where(AgentCommand.command_id.in_(command_ids))
+            ).all()
+        }
+
+    history_items: list[TaskEventHistoryItem] = []
+    for sort_id in page_sort_ids:
+        source, _, identifier = sort_id.partition(":")
+        if source == "runtime":
+            event = runtime_events_by_id.get(identifier)
+            if event is not None:
+                history_items.append(build_task_runtime_history_item(event))
+        else:
+            command = commands_by_id.get(identifier)
+            if command is not None:
+                history_items.append(build_task_command_history_item(command, task_name=task_name))
+    return history_items, total
 
 
 def build_recent_event_summary(event: TaskEvent, *, service: Service) -> RecentEventSummary:
