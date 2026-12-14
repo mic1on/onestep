@@ -233,6 +233,16 @@ tasks:
     emit: notify
 ```
 
+## 崩溃恢复示例
+
+[SQLite 崩溃恢复示例](https://github.com/mic1on/onestep/blob/main/example/sqlite_crash_recovery/README.md) 演示目标已提交、源端 ack 前进程硬退出的重放窗口。脚本在仓库副本中（不在 pip 包里），需要安装 `onestep[sqlite]`，从仓库根目录运行：
+
+```bash
+uv run --python 3.11 --extra sqlite python example/sqlite_crash_recovery/demo.py
+```
+
+重启后会按 `order_id` 幂等 upsert 重放第 42 笔，最终校验 100 个唯一订单、游标 100 和 101 次写入尝试。它只模拟进程崩溃和 at-least-once 重放，不是物理断电或通用 exactly-once，也不涉及 SQL 表队列的重试计数。
+
 ## 下一步
 
 - [入门教程](/guide/tutorial) 通过几个完整例子串起核心概念。

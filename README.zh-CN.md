@@ -356,6 +356,14 @@ SYNC_INTERVAL_SECONDS=5 PYTHONPATH=src onestep run example.cli_app:app
 PYTHONPATH=src python3 example/runtime_showcase.py
 ```
 
+[SQLite 崩溃恢复示例](example/sqlite_crash_recovery/README.md) 的脚本在仓库副本中（不在 pip 包里），需要安装 `sqlite` extra（`pip install 'onestep[sqlite]'`），从仓库根目录运行：
+
+```bash
+uv run --python 3.11 --extra sqlite python example/sqlite_crash_recovery/demo.py
+```
+
+进程在第 42 笔订单提交后、源端保存游标前硬退出，重启后按 `order_id` 幂等 upsert 重放第 42 笔，并校验 100 个唯一订单、游标 100 和 101 次写入尝试。这只是进程崩溃与 at-least-once 重放的模拟，不代表物理断电或通用 exactly-once，也不是 SQL 表队列的重试计数。
+
 ## 升级
 
 `1.0.0` 是一次运行时重写。如果你从 `0.5.x` 升级，请参阅

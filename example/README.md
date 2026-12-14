@@ -20,6 +20,12 @@ Files:
 - `mysql_incremental.py`: incremental sync using a durable cursor store
 - `mysql_binlog.py`: MySQL binlog CDC source -> table sink usage
 - `mysql_binlog.yaml`: YAML version of the MySQL binlog CDC example
+- `sqlite_crash_recovery/`: SQLite incremental source -> upsert sink with an
+  exact crash-between-commit-and-cursor window and a replay run; run from the
+  repo root with
+  `uv run --python 3.11 --extra sqlite python example/sqlite_crash_recovery/demo.py`
+  (needs the `sqlite` extra; the script lives in this checkout, not the pip
+  package). See [`sqlite_crash_recovery/README.md`](sqlite_crash_recovery/README.md).
 - `control_plane_mysql_demo.py`: interval -> handler -> MySQL table sink demo with optional
   control-plane reporting; run it from the repo root with
   `uv run onestep run example.control_plane_mysql_demo:app` so it uses this workspace's
