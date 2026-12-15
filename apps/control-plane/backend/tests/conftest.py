@@ -17,6 +17,7 @@ from onestep_control_plane_api.db.session import (
     async_connect_args,
     create_async_session_factory,
     get_db_session,
+    install_checkout_cleanup,
 )
 from onestep_control_plane_api.main import app
 from onestep_control_plane_api.ops.readiness import (
@@ -303,6 +304,7 @@ def create_test_async_engine(name: str) -> AsyncEngine:
         poolclass=NullPool,
         connect_args=async_connect_args(url),
     )
+    install_checkout_cleanup(engine)
 
     @event.listens_for(engine.sync_engine, "connect")
     def _enable_sqlite_foreign_keys(dbapi_connection: object, _: object) -> None:

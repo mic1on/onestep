@@ -803,6 +803,105 @@ def test_cancellation_during_checkout_does_not_abandon_the_connection(
     )
 
 
+def test_cancellation_inside_a_connect_listener_does_not_abandon_the_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancel in a ``connect`` listener still closes the new connection (#319).
+
+    The window is narrower than the cancelled-checkout test above and does not
+    involve the connector at all. ``_ConnectionRecord.__connect`` assigns the
+    connection *before* it runs the ``connect`` event listeners::
+
+        self.dbapi_connection = connection = pool._invoke_creator(self)
+        pool.dispatch.connect..._exec_w_sync_on_first_run(
+            self.dbapi_connection, self)
+
+    Those listeners issue real statements on this dialect (the project's
+    ``PRAGMA foreign_keys=ON`` and the pysqlite dialect's ``regexp``/``floor``
+    ``create_function`` calls), and each one is an ``await_only`` inside the
+    greenlet — a cancellation point. ``_ConnectionRecord.checkout`` calls
+    ``pool._do_get()`` outside its ``try``, so a cancellation that lands there
+    leaves no record to check in, invalidate or finalize and the connection is
+    dropped to the garbage collector. Its worker thread then writes ``stop()``'s
+    result into the loop ``asyncio.run`` already closed, which pytest reports as
+    ``PytestUnhandledThreadExceptionWarning: RuntimeError: Event loop is
+    closed`` next to a *passing* test.
+
+    The listener here parks an actual ``await_only`` round trip rather than
+    sleeping, so the cancellation is *guaranteed* to land between the connection
+    being created and the record being returned — the exact CI shape — instead
+    of racing it. The assertion is then an invariant: a checkout that is cut
+    short must still close the connection it opened.
+    """
+
+    opened: list[object] = []
+    closed: list[object] = []
+    real_init = aiosqlite.Connection.__init__
+    real_close = aiosqlite.Connection.close
+    real_create_function = aiosqlite.Connection.create_function
+    parked: dict[str, asyncio.Event] = {}
+
+    def recording_init(self, *args: object, **kwargs: object) -> None:
+        real_init(self, *args, **kwargs)
+        opened.append(self)
+
+    async def recording_close(self) -> None:
+        await real_close(self)
+        closed.append(self)
+
+    async def parking_create_function(self, *args: object, **kwargs: object) -> None:
+        # Reached from the connect listener through ``await_only``, so this is a
+        # real cancellation point inside the record's construction.
+        parked["entered"].set()
+        await parked["release"].wait()
+        await real_create_function(self, *args, **kwargs)
+
+    monkeypatch.setattr(aiosqlite.Connection, "__init__", recording_init)
+    monkeypatch.setattr(aiosqlite.Connection, "close", recording_close)
+    monkeypatch.setattr(aiosqlite.Connection, "create_function", parking_create_function)
+
+    engine = create_async_engine_from_url(f"sqlite+aiosqlite:///{tmp_path / 'listener.db'}")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _blocking_connect_listener(dbapi_connection: object, _: object) -> None:
+        dbapi_connection.create_function("cancellation_probe", 0, lambda: None)
+
+    factory = create_async_session_factory(engine)
+
+    async def work_unit() -> None:
+        async with factory() as session:
+            await session.execute(text("SELECT 1"))
+
+    async def scenario() -> None:
+        parked["entered"] = asyncio.Event()
+        parked["release"] = asyncio.Event()
+        task = asyncio.create_task(work_unit())
+        try:
+            deadline = asyncio.get_running_loop().time() + 5
+            while not parked["entered"].is_set():
+                assert asyncio.get_running_loop().time() < deadline, (
+                    "the checkout never reached the connect listener"
+                )
+                await asyncio.sleep(0)
+            # The connection exists and the record does not, which is the window.
+            assert opened, "the connection was not created before the listener ran"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            parked["release"].set()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+    assert opened, "the scenario never opened a connection, so it proves nothing"
+    assert closed == opened, (
+        "a connect listener cancelled after the connection was created abandoned "
+        "it: it was never closed, so its worker thread will later write into the "
+        "closed event loop (RuntimeError: Event loop is closed, #319)"
+    )
+
+
 def test_cancellation_that_lands_on_the_driver_does_not_wedge_the_work_unit(
     async_db: AsyncTestDatabase,
 ) -> None:

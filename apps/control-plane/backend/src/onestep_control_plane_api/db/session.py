@@ -74,6 +74,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import _ConnectionRecord
 
 from onestep_control_plane_api.core.settings import settings
 from onestep_control_plane_api.db.base import Base
@@ -292,6 +293,103 @@ def async_connect_args(async_url: str) -> dict[str, Any]:
     return {}
 
 
+def install_checkout_cleanup(engine: AsyncEngine) -> bool:
+    """Close a connection whose pool checkout failed before it was registered.
+
+    ``_ConnectionRecord.__connect`` assigns the connection *before* it runs the
+    ``connect`` event listeners::
+
+        self.dbapi_connection = connection = pool._invoke_creator(self)
+        ...
+        pool.dispatch.connect..._exec_w_sync_on_first_run(
+            self.dbapi_connection, self)
+
+    On this dialect those listeners perform database round trips — the
+    project's ``PRAGMA foreign_keys=ON`` and the pysqlite dialect's
+    ``regexp``/``floor`` ``create_function`` calls — and each is an
+    ``await_only`` inside the greenlet, so each is a cancellation point.
+    ``_ConnectionRecord.checkout`` calls ``pool._do_get()`` *outside* its
+    ``try``, so a cancellation there escapes with no record to check in,
+    invalidate or finalize: the connection that was already created is dropped
+    to the garbage collector. Its worker thread later writes ``stop()``'s result
+    into the loop ``asyncio.run`` has closed, and pytest reports
+    ``RuntimeError: Event loop is closed`` beside a *passing* test (#319).
+
+    The captured traceback, reproduced locally under load::
+
+        pool/base.py:674  in __init__       self.__connect()
+        pool/base.py:914  in __connect      )._exec_w_sync_on_first_run(...)
+        dialects/sqlite/pysqlite.py:543     dbapi_connection.create_function(
+        dialects/sqlite/aiosqlite.py:292    self.await_(...)
+        aiosqlite/core.py:160 in _execute   return await future
+        asyncio.exceptions.CancelledError
+
+    and at that point the record already held the connection.
+
+    This closes such a connection in the loop that opened it, so the pool keeps
+    the one invariant that makes the driver safe: a connection it created is
+    either registered in a record or closed. It runs only on the failure path —
+    the happy path is SQLAlchemy's own ``_ConnectionRecord(...)`` construction —
+    so it costs nothing per checkout.
+
+    Only the aiosqlite path installs this. Its ``connect`` listeners do IO
+    because SQLAlchemy has to emulate ``regexp``/``floor`` through
+    ``create_function``; PostgreSQL's psycopg3 ``on_connect`` only registers a
+    notice handler, so it has no cancellation point after the connection is
+    assigned and keeps the stock pool untouched.
+
+    ``_ConnectionRecord`` is private SQLAlchemy API, used here deliberately:
+    ``Pool._create_connection`` is the single place that constructs a record,
+    and observing the record is the only way to reach a connection whose
+    checkout raised. ``Pool._create_connection`` is defined once on the base
+    class and no pool subclass overrides it, so replacing it reproduces the
+    original behaviour exactly.
+    """
+
+    pool = engine.sync_engine.pool
+    if getattr(pool, "_onestep_checkout_cleanup", False):
+        return True
+
+    def _create_connection() -> Any:
+        # ``__new__`` first so the half-built record is reachable if ``__init__``
+        # raises: that is the only handle on a connection whose checkout was cut
+        # short, and ``_ConnectionRecord.checkout`` never gets it back.
+        record = _ConnectionRecord.__new__(_ConnectionRecord)
+        try:
+            _ConnectionRecord.__init__(record, pool)
+        except BaseException:
+            abandoned = record.dbapi_connection
+            if abandoned is not None:
+                record.dbapi_connection = None
+                _close_abandoned_connection(pool, abandoned)
+            raise
+        return record
+
+    pool._create_connection = _create_connection
+    pool._onestep_checkout_cleanup = True
+    return True
+
+
+def _close_abandoned_connection(pool: Any, connection: Any) -> None:
+    """Close one connection the pool had already opened, never raising.
+
+    The caller is already unwinding an exception — usually a cancellation — so a
+    failure here must not replace it. ``terminate=True`` is deliberate: the
+    connection never reached the pool's reset-on-return, so its transaction
+    state is unknown, and the dialect's terminate path is the one that closes
+    gracefully while still handling a cancellation that lands on the close
+    itself.
+    """
+
+    try:
+        pool._close_connection(connection, terminate=True)
+    except BaseException:
+        logger.warning(
+            "could not close a connection abandoned by a failed checkout",
+            exc_info=True,
+        )
+
+
 def create_async_engine_from_url(database_url: str) -> AsyncEngine:
     """Create an :class:`AsyncEngine` for a supported async database URL."""
 
@@ -313,6 +411,7 @@ def create_async_engine_from_url(database_url: str) -> AsyncEngine:
         ) from exc
 
     if is_sqlite:
+        install_checkout_cleanup(created)
 
         @event.listens_for(created.sync_engine, "connect")
         def _enable_sqlite_foreign_keys(dbapi_connection: object, _: object) -> None:
