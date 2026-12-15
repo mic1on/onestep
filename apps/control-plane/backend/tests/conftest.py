@@ -1,8 +1,11 @@
+import asyncio
+import gc
 import os
 import shutil
 import tempfile
 import time
 import uuid
+import weakref
 from collections.abc import Generator
 from datetime import UTC, datetime
 
@@ -14,6 +17,7 @@ from onestep_control_plane_api.db import session as db_session_module
 from onestep_control_plane_api.db.base import Base
 from onestep_control_plane_api.db.session import (
     SessionLocal,
+    async_connect_args,
     create_async_session_factory,
     get_db_session,
 )
@@ -42,6 +46,133 @@ from sqlalchemy.pool import NullPool
 TEST_INGEST_TOKEN = "test-ingest-token"
 TEST_WORKER_AGENT_REGISTRATION_TOKEN = "test-worker-registration-token"
 TEST_HEAD_REVISION = get_expected_migration_heads()[0]
+
+
+class _AiosqliteLifecycleProbe:
+    """Fail the suite when an aiosqlite connection is abandoned unclosed (#319).
+
+    ``aiosqlite.Connection._connect`` catches ``BaseException``, calls
+    ``stop()`` without awaiting it and clears ``_connection``. ``__del__`` then
+    returns early because it sees no connection, so the driver's worker thread
+    keeps a live ``sqlite3`` connection nobody closes; its queued ``stop()``
+    completes later, after the owning loop closed, and the worker thread raises
+    ``RuntimeError: Event loop is closed`` from ``call_soon_threadsafe``. That
+    arrives as ``PytestUnhandledThreadExceptionWarning`` beside a *passing*
+    test, so nothing in the suite notices it without a guard.
+
+    The question asked is the issue's own: was any connection garbage-collected
+    without ``close()`` after the loop that created it had closed? Only that
+    moment is judged — a connection still alive and referenced at teardown is
+    not a leak, because the code that owns it may still close it.
+
+    ``gc.collect()`` runs once at session end so the verdict does not depend on
+    when the collector happened to run. Cost: one wrapper call per
+    ``__init__``/``close``/``__del__`` plus one dict entry, and a single
+    collection per session. No extra round trips, no sleeps, no polling.
+    """
+
+    def __init__(self) -> None:
+        self._records: dict[int, dict[str, object]] = {}
+        self._leaks: list[str] = []
+        self._test = "<none>"
+        self._enabled = False
+
+    def install(self) -> None:
+        try:
+            import aiosqlite.core as core
+        except ImportError:  # pragma: no cover - aiosqlite is a dev/test extra
+            return
+
+        self._original_init = core.Connection.__init__
+        self._original_del = core.Connection.__del__
+        self._original_close = core.Connection.close
+        probe = self
+
+        # Plain functions, not bound methods: ``__del__`` is looked up on the
+        # type and called with the instance, so a bound method would receive it
+        # twice.
+        def _init(connection: object, *args: object, **kwargs: object) -> None:
+            probe._original_init(connection, *args, **kwargs)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            probe._records[id(connection)] = {
+                "loop": weakref.ref(loop) if loop is not None else None,
+                "closed": False,
+                "test": probe._test,
+            }
+
+        async def _close(connection: object) -> None:
+            record = probe._records.get(id(connection))
+            try:
+                await probe._original_close(connection)
+            finally:
+                if record is not None:
+                    record["closed"] = True
+
+        def _del(connection: object) -> None:
+            record = probe._records.pop(id(connection), None)
+            probe._record_if_abandoned(record)
+            probe._original_del(connection)
+
+        core.Connection.__init__ = _init
+        core.Connection.close = _close
+        core.Connection.__del__ = _del
+        self._enabled = True
+
+    def start_test(self, nodeid: str) -> None:
+        self._test = nodeid
+
+    def _record_if_abandoned(self, record: dict[str, object] | None) -> None:
+        if record is None or record["closed"]:
+            return
+        loop_ref = record["loop"]
+        if loop_ref is None:
+            # Created outside a running loop, so there is no loop to outlive.
+            return
+        loop = loop_ref()
+        # A dead weakref means the loop itself was collected, which implies it
+        # closed first: that is the failure this guard exists for.
+        if loop is not None and not loop.is_closed():
+            return
+        self._leaks.append(
+            f"{record['test']}: an aiosqlite connection was garbage-collected without "
+            "close() after its event loop closed; its worker thread will write into a "
+            "dead loop (RuntimeError: Event loop is closed, #319)"
+        )
+
+    def finish_session(self) -> None:
+        """Report every abandoned connection, attributed to the test that made it.
+
+        A leak is collected at an arbitrary later moment — often during another
+        test — so the report names the test that created the connection, not
+        the one that happened to trigger the collection.
+        """
+
+        if not self._enabled:
+            return
+        gc.collect()
+        if self._leaks:
+            leaks, self._leaks = self._leaks, []
+            raise AssertionError("\n".join(leaks))
+
+
+_LIFECYCLE_PROBE = _AiosqliteLifecycleProbe()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    import onestep_control_plane_api.db.models  # noqa: F401
+
+    _LIFECYCLE_PROBE.install()
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    _LIFECYCLE_PROBE.start_test(item.nodeid)
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    _LIFECYCLE_PROBE.finish_session()
 
 
 #: Directory holding every test database. File-backed, not ``:memory:``: see
@@ -142,10 +273,12 @@ def create_test_async_engine(name: str) -> AsyncEngine:
     loop that uses it.
     """
 
+    url = shared_cache_async_url(name)
     engine = create_async_engine(
-        shared_cache_async_url(name),
+        url,
         future=True,
         poolclass=NullPool,
+        connect_args=async_connect_args(url),
     )
 
     @event.listens_for(engine.sync_engine, "connect")
@@ -333,10 +466,6 @@ class _TrackingSession(AsyncSession):
 def override_db_session(engine) -> Generator[Session, None, None]:
     with Session(engine) as session:
         yield session
-
-
-def pytest_configure() -> None:
-    import onestep_control_plane_api.db.models  # noqa: F401
 
 
 @pytest.fixture()
