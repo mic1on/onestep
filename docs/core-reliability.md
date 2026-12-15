@@ -95,7 +95,7 @@ restarts or ownership changes is a per-source property:
 | Source | Counter persistence |
 | --- | --- |
 | Memory queue | Process-local. Returned unstarted deliveries keep their count and are redelivered first, in return order; `size()` may temporarily exceed `maxsize` while stopping. |
-| SQL table queue (`onestep-sql` ≥ 0.7.2) | Per row, in the database. `retry()` increments before applying `nack`; `release_unstarted()` applies `nack` without incrementing; `ack()` / `complete()` clear it. Terminal `fail()` keeps the exhausted count while the row still matches `where`, so the row continues down the failure/DLQ path instead of getting a fresh retry budget. |
+| SQL table queue (`onestep-sql` ≥ 0.7.2) | Per source instance, keyed by the row key — not a database column. `retry()` increments before applying `nack`; `release_unstarted()` applies `nack` without incrementing; `ack()` / `complete()` clear it. Terminal `fail()` keeps the exhausted count while the row still matches `where`, so the row continues down the failure/DLQ path instead of getting a fresh retry budget. A new instance or process starts at zero. See [SQL Table-Queue Attempt Counters](#sql-table-queue-attempt-counters). |
 | MySQL binlog CDC (`onestep-sql` ≥ 0.7.2) | Local redelivery queue guarded by the cursor barrier; counts reset on restart, which replays unacknowledged events from the persisted cursor. See [SQL](/broker/sql#确认与恢复). |
 | Redis Streams (`onestep-redis` ≥ 0.2.3) | Stored in the PEL, preserved across worker restarts: `attempts = encoded_attempts + times_delivered - 1`. Expired entries from any consumer (including dead processes) are reclaimed by a bounded `XAUTOCLAIM` scan (`reclaim_idle_ms`, default 60000); active deliveries renew every 1/3 of the interval. ACK, retry, and lease renewal atomically fence on the PEL consumer and delivery count. |
 | Kafka (`onestep-kafka` ≥ 0.1.4) | Not persisted by the broker. The local retry budget applies per continuous partition assignment and resets on restart or rebalance; cross-disconnect bounds need a broker-side dead-letter policy. Commits follow the completion prefix of actually fetched records. |
@@ -107,6 +107,40 @@ restarts or ownership changes is a per-source property:
 In every case, a restart can re-deliver rows that already succeeded, so
 handlers and sinks must be idempotent; `MaxAttempts` bounds retries within the
 documented lifetime of the counter.
+
+## SQL Table-Queue Attempt Counters
+
+SQL table-queue sources (MySQL, PostgreSQL, and SQLite through `onestep-sql`)
+keep `Envelope.attempts` per source instance, keyed by the row key. The counter
+is not a database column and it is not shared between workers or processes.
+The row's own status columns are durable; the retry count is not part of that
+durable state, so a new instance reading the same requeued row starts at `0`.
+
+- `retry()` increments the count before applying the configured `nack` update.
+- `release_unstarted()` applies `nack` without incrementing.
+- `ack()` and `complete()` clear the count.
+- Terminal `fail()` applies `nack`. If the row still matches `where`, the same
+  source instance reclaims it with the exhausted count, so it continues down
+  the failure/DLQ path instead of getting a fresh budget. If the terminal
+  `nack` makes the row ineligible, the row is not reclaimed and the local count
+  is dropped.
+- A new source instance, worker, or process starts at zero even when it reads
+  the same requeued row from the same database. `MaxAttempts` is therefore a
+  per-process retry budget for this source type, not durable cross-worker
+  execution state. Use tracked execution when attempts and leases must survive
+  ownership changes.
+
+`incremental` sources are a separate contract: their retry rows and counts are
+in memory, while the durable cursor is persisted, so a restart replays from
+the persisted cursor with counts reset. Tracked execution is the durable
+execution path: attempts and leases live in the execution and attempt tables.
+
+The same-process and restart boundaries are pinned on `main` by
+[`tests/contract/test_table_queue_attempt_lifetime.py`](https://github.com/mic1on/onestep/blob/main/tests/contract/test_table_queue_attempt_lifetime.py)
+and the reproducible
+[`scripts/table_queue_attempt_lifetime.py`](https://github.com/mic1on/onestep/blob/main/scripts/table_queue_attempt_lifetime.py)
+experiment. The experiment runs on temporary SQLite; MySQL and PostgreSQL
+share the source implementation but are not live-tested by that script.
 
 ## Failure Semantics
 
