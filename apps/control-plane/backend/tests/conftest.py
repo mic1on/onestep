@@ -14,8 +14,10 @@ from onestep_control_plane_api.db import session as db_session_module
 from onestep_control_plane_api.db.base import Base
 from onestep_control_plane_api.db.session import (
     SessionLocal,
+    async_connect_args,
     create_async_session_factory,
     get_db_session,
+    install_checkout_cleanup,
 )
 from onestep_control_plane_api.main import app
 from onestep_control_plane_api.ops.readiness import (
@@ -42,6 +44,159 @@ from sqlalchemy.pool import NullPool
 TEST_INGEST_TOKEN = "test-ingest-token"
 TEST_WORKER_AGENT_REGISTRATION_TOKEN = "test-worker-registration-token"
 TEST_HEAD_REVISION = get_expected_migration_heads()[0]
+
+
+class _AiosqliteLifecycleProbe:
+    """Fail the suite when an aiosqlite connection abandons its sqlite3 handle (#319).
+
+    ``aiosqlite.Connection._connect`` catches ``BaseException``, calls
+    ``stop()`` without awaiting the future it returns, and clears
+    ``_connection``. ``__del__`` then returns early because it sees no
+    connection, so nothing ever closes the ``sqlite3`` connection the connector
+    already produced. The queued ``stop()`` runs whenever the worker thread
+    reaches it — after the owning loop closed — and ``call_soon_threadsafe``
+    raises ``RuntimeError: Event loop is closed``. pytest surfaces that as
+    ``PytestUnhandledThreadExceptionWarning`` beside a *passing* test.
+
+    The probe judges the one fact that decides whether that can happen: was the
+    ``sqlite3.Connection`` the connector produced ever closed? It wraps the
+    connector's result, so the handle is observed directly rather than inferred
+    from ``stop()`` bookkeeping. ``__del__`` passes this test — it calls
+    ``stop()``, whose queued function does close the handle — while a cancelled
+    ``_connect`` fails it, because the handle was never assigned to the driver
+    and nothing else knows about it. An earlier version judged "``stop()``
+    returned a future that was never awaited" and produced exactly that false
+    positive.
+
+    Handles that are already closed are dropped at each test's teardown — a
+    closed handle can never leak — so what stays referenced until session end is
+    only the connections still open, which is zero on a healthy run. The verdict
+    is therefore not sensitive to when the collector runs, and the probe does not
+    keep the suite's ~600 closed connections alive. Cost: one wrapper closure
+    and two dict entries per connection, one ``total_changes`` read per handle at
+    teardown. No extra round trips, no sleeps, no polling.
+    """
+
+    def __init__(self) -> None:
+        self._handles: list[object] = []
+        self._owners: dict[int, str] = {}
+        self._sqlite3: object | None = None
+        self._test = "<none>"
+        self._enabled = False
+
+    def install(self) -> None:
+        try:
+            import sqlite3
+
+            import aiosqlite.core as core
+        except ImportError:  # pragma: no cover - aiosqlite is a dev/test extra
+            return
+
+        self._sqlite3 = sqlite3
+        original_init = core.Connection.__init__
+        probe = self
+
+        def _init(connection: object, connector: object, *args: object, **kwargs: object):
+            def recording_connector():
+                handle = connector()
+                # Referenced until this test's teardown, so the verdict can still
+                # ask the handle whether it was closed; a closed one is dropped
+                # there and never pinned.
+                probe._handles.append(handle)
+                probe._owners[id(handle)] = probe._test
+                return handle
+
+            original_init(connection, recording_connector, *args, **kwargs)
+
+        core.Connection.__init__ = _init
+        self._enabled = True
+
+    def start_test(self, nodeid: str) -> None:
+        self._test = nodeid
+
+    def finish_test(self) -> None:
+        """Forget the handles this test already closed.
+
+        A closed handle cannot leak, so keeping it would only pin the object.
+        What survives into the next test is a connection that was still open at
+        teardown, which is exactly the set worth judging at session end.
+        """
+
+        if not self._enabled or self._sqlite3 is None:
+            return
+        self._handles = [
+            handle
+            for handle in self._handles
+            if not self._is_closed(handle, self._sqlite3)
+        ]
+
+    def finish_session(self) -> None:
+        """Report every sqlite3 handle that no code path ever closed.
+
+        Closing a ``sqlite3.Connection`` is the only way to release it, and the
+        driver's own ``close()`` and its ``__del__`` both end up calling it, so
+        an unclosed handle is precisely the connection that will later be
+        finalized by the interpreter after its worker thread has already tried
+        to write into the dead loop.
+        """
+
+        if not self._enabled or self._sqlite3 is None:
+            return
+        abandoned: dict[str, int] = {}
+        for handle in self._handles:
+            if self._is_closed(handle, self._sqlite3):
+                continue
+            owner = self._owners[id(handle)]
+            abandoned[owner] = abandoned.get(owner, 0) + 1
+        self._handles = []
+        self._owners = {}
+        if abandoned:
+            detail = "; ".join(f"{test} ({count})" for test, count in abandoned.items())
+            raise AssertionError(
+                "an aiosqlite connection abandoned its sqlite3 handle unclosed: "
+                f"{detail}. The driver's worker thread will write into a closed event "
+                "loop (RuntimeError: Event loop is closed, #319)"
+            )
+
+    @staticmethod
+    def _is_closed(handle: object, sqlite3_module: object) -> bool:
+        """Ask the handle whether it is closed.
+
+        ``close`` is a read-only attribute on the immutable C type, so it cannot
+        be wrapped per instance or on the class; the only signal available
+        after the fact is that every operation on a closed connection raises
+        ``ProgrammingError``. ``total_changes`` is used because it is the one
+        read that a closed connection refuses *and* an open one answers from any
+        thread — ``execute`` would also raise for the worker thread's own
+        connection, which is a different error entirely.
+        """
+
+        try:
+            handle.total_changes
+        except sqlite3_module.ProgrammingError:
+            return True
+        return False
+
+
+_LIFECYCLE_PROBE = _AiosqliteLifecycleProbe()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    import onestep_control_plane_api.db.models  # noqa: F401
+
+    _LIFECYCLE_PROBE.install()
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    _LIFECYCLE_PROBE.start_test(item.nodeid)
+
+
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> None:
+    _LIFECYCLE_PROBE.finish_test()
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    _LIFECYCLE_PROBE.finish_session()
 
 
 #: Directory holding every test database. File-backed, not ``:memory:``: see
@@ -142,11 +297,14 @@ def create_test_async_engine(name: str) -> AsyncEngine:
     loop that uses it.
     """
 
+    url = shared_cache_async_url(name)
     engine = create_async_engine(
-        shared_cache_async_url(name),
+        url,
         future=True,
         poolclass=NullPool,
+        connect_args=async_connect_args(url),
     )
+    install_checkout_cleanup(engine)
 
     @event.listens_for(engine.sync_engine, "connect")
     def _enable_sqlite_foreign_keys(dbapi_connection: object, _: object) -> None:
@@ -333,10 +491,6 @@ class _TrackingSession(AsyncSession):
 def override_db_session(engine) -> Generator[Session, None, None]:
     with Session(engine) as session:
         yield session
-
-
-def pytest_configure() -> None:
-    import onestep_control_plane_api.db.models  # noqa: F401
 
 
 @pytest.fixture()

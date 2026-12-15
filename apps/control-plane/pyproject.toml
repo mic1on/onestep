@@ -65,6 +65,14 @@ include = [
 [tool.pytest.ini_options]
 addopts = "-q"
 testpaths = ["backend/tests"]
+filterwarnings = [
+  # An aiosqlite connection abandoned unclosed makes its worker thread write
+  # into a loop that has already closed (#277, #319). pytest reports that as
+  # this warning next to a *passing* test, so without promoting it the leak is
+  # invisible. `backend/tests/conftest.py` names the test that created such a
+  # connection; this makes any other source fail loudly too.
+  "error::pytest.PytestUnhandledThreadExceptionWarning",
+]
 
 [tool.ruff]
 line-length = 100

@@ -62,7 +62,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Iterator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import sqlalchemy as sa
 from sqlalchemy import event
@@ -74,11 +74,14 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import _ConnectionRecord
 
 from onestep_control_plane_api.core.settings import settings
 from onestep_control_plane_api.db.base import Base
 
 logger = logging.getLogger("onestep_control_plane_api.db.session")
+
+_T = TypeVar("_T")
 
 #: Async dialects this project supports. PostgreSQL through psycopg3 is the
 #: production path; sqlite+aiosqlite is the test path.
@@ -213,6 +216,180 @@ def create_engine_from_url(database_url: str) -> Engine:
     return engine
 
 
+async def _connect_aiosqlite_uninterrupted(*args: Any, **kwargs: Any) -> Any:
+    """Open an aiosqlite connection that a cancellation cannot abandon.
+
+    A work unit's *first* statement is its pool checkout, and on this driver
+    the checkout is where the connection is actually created: a worker thread
+    starts and ``Connection._connect`` awaits the ``sqlite3`` connector inside
+    it. That coroutine's ``except BaseException`` branch calls ``stop()``
+    without awaiting the future it returns, then clears ``_connection`` — so
+    ``__del__`` returns early because it sees no connection, and nothing ever
+    closes the driver's ``sqlite3`` connection. The queued ``stop()`` completes
+    whenever the worker thread reaches it, usually after the owning loop has
+    closed, and ``call_soon_threadsafe`` raises ``RuntimeError: Event loop is
+    closed`` (#319).
+
+    Measured on the two paths that hit it — the notification scanner's scan
+    work unit and the worker-agent disconnect cleanup — the abandoned
+    connection's only ``stop()`` call has this stack::
+
+        .../aiosqlite/core.py:170 in _connect
+            self.stop()
+
+    so the window is the checkout, not ``close()``. ``close()`` is safe on its
+    own: its ``finally`` runs ``stop()`` and awaits it, and a cancellation that
+    lands on that await is turned into an exception by ``_execute`` before the
+    ``finally`` runs. Widening ``close()`` by 300 ms on the test path produces
+    no abandoned connection at all.
+
+    The connect therefore runs to completion in its own task via
+    :func:`_complete_uninterrupted`, and a cancellation that arrives mid-connect
+    closes the connection in the loop that opened it before being re-raised. The
+    caller still observes a cancelled checkout; it just no longer strands a
+    driver thread.
+
+    Installed as the dialect's ``async_creator_fn``, so it covers every
+    connection on the SQLite path and nothing else: PostgreSQL's psycopg3 driver
+    owns its own cancellation contract.
+    """
+
+    # Imported here, not at module scope: ``aiosqlite`` ships in the test/dev
+    # extras, so a PostgreSQL deployment must not need it to import this module.
+    import aiosqlite
+
+    connection = aiosqlite.connect(*args, **kwargs)
+    # The dialect sets this when it creates the connection itself; a custom
+    # creator owns it, or the worker thread keeps the process alive.
+    connection._thread.daemon = True
+
+    try:
+        await _complete_uninterrupted(connection.__aenter__())
+    except asyncio.CancelledError:
+        # The connect completed anyway, so the driver owns a live connection
+        # and a running thread. Close it here, in the loop that opened it,
+        # before reporting the cancellation.
+        await _complete_uninterrupted(connection.close())
+        raise
+    return connection
+
+
+def async_connect_args(async_url: str) -> dict[str, Any]:
+    """Driver arguments for ``create_async_engine``.
+
+    Only the SQLite test path needs one: its driver's connect is the one place
+    a cancellation can abandon a live connection (#319). PostgreSQL keeps the
+    driver's own defaults.
+
+    Exported because the test harness builds its own engines (``NullPool`` over
+    a file-backed database) rather than going through
+    :func:`create_async_engine_from_url`. A harness engine that skipped this
+    would exercise a driver configuration production never uses, and would
+    reproduce the leak the fix exists to prevent.
+    """
+
+    if async_url.startswith("sqlite+aiosqlite"):
+        return {"async_creator_fn": _connect_aiosqlite_uninterrupted}
+    return {}
+
+
+def install_checkout_cleanup(engine: AsyncEngine) -> bool:
+    """Close a connection whose pool checkout failed before it was registered.
+
+    ``_ConnectionRecord.__connect`` assigns the connection *before* it runs the
+    ``connect`` event listeners::
+
+        self.dbapi_connection = connection = pool._invoke_creator(self)
+        ...
+        pool.dispatch.connect..._exec_w_sync_on_first_run(
+            self.dbapi_connection, self)
+
+    On this dialect those listeners perform database round trips — the
+    project's ``PRAGMA foreign_keys=ON`` and the pysqlite dialect's
+    ``regexp``/``floor`` ``create_function`` calls — and each is an
+    ``await_only`` inside the greenlet, so each is a cancellation point.
+    ``_ConnectionRecord.checkout`` calls ``pool._do_get()`` *outside* its
+    ``try``, so a cancellation there escapes with no record to check in,
+    invalidate or finalize: the connection that was already created is dropped
+    to the garbage collector. Its worker thread later writes ``stop()``'s result
+    into the loop ``asyncio.run`` has closed, and pytest reports
+    ``RuntimeError: Event loop is closed`` beside a *passing* test (#319).
+
+    The captured traceback, reproduced locally under load::
+
+        pool/base.py:674  in __init__       self.__connect()
+        pool/base.py:914  in __connect      )._exec_w_sync_on_first_run(...)
+        dialects/sqlite/pysqlite.py:543     dbapi_connection.create_function(
+        dialects/sqlite/aiosqlite.py:292    self.await_(...)
+        aiosqlite/core.py:160 in _execute   return await future
+        asyncio.exceptions.CancelledError
+
+    and at that point the record already held the connection.
+
+    This closes such a connection in the loop that opened it, so the pool keeps
+    the one invariant that makes the driver safe: a connection it created is
+    either registered in a record or closed. It runs only on the failure path —
+    the happy path is SQLAlchemy's own ``_ConnectionRecord(...)`` construction —
+    so it costs nothing per checkout.
+
+    Only the aiosqlite path installs this. Its ``connect`` listeners do IO
+    because SQLAlchemy has to emulate ``regexp``/``floor`` through
+    ``create_function``; PostgreSQL's psycopg3 ``on_connect`` only registers a
+    notice handler, so it has no cancellation point after the connection is
+    assigned and keeps the stock pool untouched.
+
+    ``_ConnectionRecord`` is private SQLAlchemy API, used here deliberately:
+    ``Pool._create_connection`` is the single place that constructs a record,
+    and observing the record is the only way to reach a connection whose
+    checkout raised. ``Pool._create_connection`` is defined once on the base
+    class and no pool subclass overrides it, so replacing it reproduces the
+    original behaviour exactly.
+    """
+
+    pool = engine.sync_engine.pool
+    if getattr(pool, "_onestep_checkout_cleanup", False):
+        return True
+
+    def _create_connection() -> Any:
+        # ``__new__`` first so the half-built record is reachable if ``__init__``
+        # raises: that is the only handle on a connection whose checkout was cut
+        # short, and ``_ConnectionRecord.checkout`` never gets it back.
+        record = _ConnectionRecord.__new__(_ConnectionRecord)
+        try:
+            _ConnectionRecord.__init__(record, pool)
+        except BaseException:
+            abandoned = record.dbapi_connection
+            if abandoned is not None:
+                record.dbapi_connection = None
+                _close_abandoned_connection(pool, abandoned)
+            raise
+        return record
+
+    pool._create_connection = _create_connection
+    pool._onestep_checkout_cleanup = True
+    return True
+
+
+def _close_abandoned_connection(pool: Any, connection: Any) -> None:
+    """Close one connection the pool had already opened, never raising.
+
+    The caller is already unwinding an exception — usually a cancellation — so a
+    failure here must not replace it. ``terminate=True`` is deliberate: the
+    connection never reached the pool's reset-on-return, so its transaction
+    state is unknown, and the dialect's terminate path is the one that closes
+    gracefully while still handling a cancellation that lands on the close
+    itself.
+    """
+
+    try:
+        pool._close_connection(connection, terminate=True)
+    except BaseException:
+        logger.warning(
+            "could not close a connection abandoned by a failed checkout",
+            exc_info=True,
+        )
+
+
 def create_async_engine_from_url(database_url: str) -> AsyncEngine:
     """Create an :class:`AsyncEngine` for a supported async database URL."""
 
@@ -220,7 +397,12 @@ def create_async_engine_from_url(database_url: str) -> AsyncEngine:
     is_sqlite = async_url.startswith("sqlite")
 
     try:
-        created = create_async_engine(async_url, future=True, pool_pre_ping=not is_sqlite)
+        created = create_async_engine(
+            async_url,
+            future=True,
+            pool_pre_ping=not is_sqlite,
+            connect_args=async_connect_args(async_url),
+        )
     except ModuleNotFoundError as exc:
         raise UnsupportedAsyncDatabaseError(
             f"The async database driver for {async_url!r} is not installed: {exc}. "
@@ -229,6 +411,7 @@ def create_async_engine_from_url(database_url: str) -> AsyncEngine:
         ) from exc
 
     if is_sqlite:
+        install_checkout_cleanup(created)
 
         @event.listens_for(created.sync_engine, "connect")
         def _enable_sqlite_foreign_keys(dbapi_connection: object, _: object) -> None:
@@ -311,8 +494,8 @@ def get_db_session() -> Iterator[Session]:
         yield session
 
 
-async def _complete_uninterrupted(step: Awaitable[None]) -> None:
-    """Run a work unit's finishing step to completion, then report cancellation.
+async def _complete_uninterrupted(step: Awaitable[_T]) -> _T:
+    """Run a database step to completion, then report cancellation.
 
     ``AsyncSession.commit()`` and ``close()`` are not atomic with respect to
     cancellation. SQLAlchemy awaits the driver inside a greenlet, so a
@@ -334,13 +517,21 @@ async def _complete_uninterrupted(step: Awaitable[None]) -> None:
     outcome. Measured cost on the SQLite test path: about +40 us per finishing
     step on top of ~840 us per work unit (one extra task and scheduling step); a
     PostgreSQL work unit is a network round trip, where that is noise.
+
+    ``session_scope`` uses this for its finishing step. It also covers the
+    other database round trip that cannot be cut in half: opening the
+    connection itself, where a cancellation that lands mid-connect makes the
+    aiosqlite driver drop a live connection (see
+    :func:`_connect_aiosqlite_uninterrupted`, #319). No other step needs it —
+    ``close()`` is already atomic against cancellation, measured, which is why
+    this covers the connect and the work unit's finishing step only.
     """
 
     task = asyncio.ensure_future(step)
     interrupted = False
     while True:
         try:
-            await asyncio.shield(task)
+            result = await asyncio.shield(task)
             break
         except asyncio.CancelledError:
             if task.cancelled():
@@ -350,10 +541,11 @@ async def _complete_uninterrupted(step: Awaitable[None]) -> None:
             if task.done():
                 # It finished in the same loop iteration the cancellation
                 # arrived; surface its outcome instead of losing it.
-                task.result()
+                result = task.result()
                 break
     if interrupted:
         raise asyncio.CancelledError
+    return result
 
 
 async def _commit_and_close(session: AsyncSession) -> None:
