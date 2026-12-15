@@ -250,6 +250,24 @@ tasks:
     emit: notify
 ```
 
+## 崩溃恢复示例
+
+[SQLite 崩溃恢复示例](https://github.com/mic1on/onestep/blob/main/example/sqlite_crash_recovery/README.md)
+演示"目标行已提交、源端游标未保存"时的重放窗口。脚本只存在于仓库源码中（不在 pip 包里），
+因此要在包含 `example/sqlite_crash_recovery/` 的 main 分支仓库源码根目录执行，并先安装 `sqlite` extra：
+
+```bash
+uv run --python 3.11 --extra sqlite python example/sqlite_crash_recovery/demo.py
+```
+
+第一个子进程在第 42 笔订单提交后、源端保存游标前硬退出，此时目标表 42 行、游标停在 41。
+重启后的第二个进程按 `order_id` 幂等 upsert 重放第 42 笔，最终校验 100 个唯一订单、游标 100，
+以及 100 次投递加 1 次重放共 101 次写入尝试。
+
+它只模拟进程崩溃与 at-least-once 重放，不是物理断电，也不是通用 exactly-once；换成非幂等的
+Sink 会重复写入第 42 笔。该示例使用 incremental source 加 table sink，与
+[SQL 表队列的重试计数](/core-reliability#sql-table-queue-attempt-counters)无关。
+
 ## 下一步
 
 - [入门教程](/guide/tutorial) 通过几个完整例子串起核心概念。
