@@ -216,28 +216,41 @@ def create_engine_from_url(database_url: str) -> Engine:
 
 
 async def _connect_aiosqlite_uninterrupted(*args: Any, **kwargs: Any) -> Any:
-    """Open an aiosqlite connection without letting a cancel abandon it.
+    """Open an aiosqlite connection that a cancellation cannot abandon.
 
-    ``aiosqlite.Connection`` starts its worker thread in ``__await__`` and then
-    awaits the ``sqlite3`` connector through ``_connect``. That coroutine's
-    ``except BaseException`` branch calls ``stop()`` and clears
-    ``_connection``; ``__del__`` then returns early because it sees no
-    connection, so the driver's thread is left holding a ``sqlite3`` connection
-    nobody closes. Its queued ``stop()`` future completes later, after the
-    owning loop has closed, and the worker thread's
-    ``call_soon_threadsafe`` raises ``RuntimeError: Event loop is closed``
-    (#319). A plain ``asyncio`` cancellation is what reaches this window — the
-    work units that own a connection are not shielded at that level.
+    A work unit's *first* statement is its pool checkout, and on this driver
+    the checkout is where the connection is actually created: a worker thread
+    starts and ``Connection._connect`` awaits the ``sqlite3`` connector inside
+    it. That coroutine's ``except BaseException`` branch calls ``stop()``
+    without awaiting the future it returns, then clears ``_connection`` — so
+    ``__del__`` returns early because it sees no connection, and nothing ever
+    closes the driver's ``sqlite3`` connection. The queued ``stop()`` completes
+    whenever the worker thread reaches it, usually after the owning loop has
+    closed, and ``call_soon_threadsafe`` raises ``RuntimeError: Event loop is
+    closed`` (#319).
 
-    The connect therefore runs in its own task and is awaited through
-    ``asyncio.shield``: a cancellation that arrives mid-connect no longer
-    aborts the ``sqlite3`` round trip. The connection is closed in the loop
-    that opened it before the cancellation is re-raised, so the caller still
-    sees a cancelled checkout — only without stranding a driver thread.
+    Measured on the two paths that hit it — the notification scanner's scan
+    work unit and the worker-agent disconnect cleanup — the abandoned
+    connection's only ``stop()`` call has this stack::
 
-    This is installed as the dialect's ``async_creator_fn``, so it applies to
-    every checkout on the SQLite test path and to nothing else: PostgreSQL's
-    psycopg3 driver owns its cancellation contract.
+        .../aiosqlite/core.py:170 in _connect
+            self.stop()
+
+    so the window is the checkout, not ``close()``. ``close()`` is safe on its
+    own: its ``finally`` runs ``stop()`` and awaits it, and a cancellation that
+    lands on that await is turned into an exception by ``_execute`` before the
+    ``finally`` runs. Widening ``close()`` by 300 ms on the test path produces
+    no abandoned connection at all.
+
+    The connect therefore runs to completion in its own task via
+    :func:`_complete_uninterrupted`, and a cancellation that arrives mid-connect
+    closes the connection in the loop that opened it before being re-raised. The
+    caller still observes a cancelled checkout; it just no longer strands a
+    driver thread.
+
+    Installed as the dialect's ``async_creator_fn``, so it covers every
+    connection on the SQLite path and nothing else: PostgreSQL's psycopg3 driver
+    owns its own cancellation contract.
     """
 
     # Imported here, not at module scope: ``aiosqlite`` ships in the test/dev
@@ -408,9 +421,11 @@ async def _complete_uninterrupted(step: Awaitable[_T]) -> _T:
 
     ``session_scope`` uses this for its finishing step. It also covers the
     other database round trip that cannot be cut in half: opening the
-    connection itself, where the aiosqlite driver drops a live connection when
-    a cancellation lands mid-connect (see
-    :func:`_connect_aiosqlite_uninterrupted`, #319).
+    connection itself, where a cancellation that lands mid-connect makes the
+    aiosqlite driver drop a live connection (see
+    :func:`_connect_aiosqlite_uninterrupted`, #319). No other step needs it —
+    ``close()`` is already atomic against cancellation, measured, which is why
+    this covers the connect and the work unit's finishing step only.
     """
 
     task = asyncio.ensure_future(step)
