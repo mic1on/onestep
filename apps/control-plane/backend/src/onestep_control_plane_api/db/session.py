@@ -74,7 +74,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import _ConnectionRecord
+from sqlalchemy.pool import StaticPool, _ConnectionRecord
 
 from onestep_control_plane_api.core.settings import settings
 from onestep_control_plane_api.db.base import Base
@@ -293,6 +293,26 @@ def async_connect_args(async_url: str) -> dict[str, Any]:
     return {}
 
 
+def _create_connection_record(pool: Any) -> Any:
+    """Construct one pool record, closing its connection if construction fails.
+
+    ``__new__`` first so the half-built record is reachable if ``__init__``
+    raises: that is the only handle on a connection whose checkout was cut
+    short, and ``_ConnectionRecord.checkout`` never gets it back.
+    """
+
+    record = _ConnectionRecord.__new__(_ConnectionRecord)
+    try:
+        _ConnectionRecord.__init__(record, pool)
+    except BaseException:
+        abandoned = record.dbapi_connection
+        if abandoned is not None:
+            record.dbapi_connection = None
+            _close_abandoned_connection(pool, abandoned)
+        raise
+    return record
+
+
 def install_checkout_cleanup(engine: AsyncEngine) -> bool:
     """Close a connection whose pool checkout failed before it was registered.
 
@@ -328,9 +348,9 @@ def install_checkout_cleanup(engine: AsyncEngine) -> bool:
 
     This closes such a connection in the loop that opened it, so the pool keeps
     the one invariant that makes the driver safe: a connection it created is
-    either registered in a record or closed. It runs only on the failure path —
-    the happy path is SQLAlchemy's own ``_ConnectionRecord(...)`` construction —
-    so it costs nothing per checkout.
+    either registered in a record or closed. A successful construction returns
+    the ordinary ``_ConnectionRecord`` with unchanged semantics; only a failed
+    construction takes the cleanup path.
 
     Only the aiosqlite path installs this. Its ``connect`` listeners do IO
     because SQLAlchemy has to emulate ``regexp``/``floor`` through
@@ -339,33 +359,53 @@ def install_checkout_cleanup(engine: AsyncEngine) -> bool:
     assigned and keeps the stock pool untouched.
 
     ``_ConnectionRecord`` is private SQLAlchemy API, used here deliberately:
-    ``Pool._create_connection`` is the single place that constructs a record,
-    and observing the record is the only way to reach a connection whose
-    checkout raised. ``Pool._create_connection`` is defined once on the base
-    class and no pool subclass overrides it, so replacing it reproduces the
-    original behaviour exactly.
+    observing the record is the only way to reach a connection whose checkout
+    raised. On SQLAlchemy 2.0.48, ``Pool._create_connection`` is the record
+    construction point for ``QueuePool`` and ``NullPool``, but it is not a
+    universal seam: ``StaticPool`` overrides ``_create_connection`` to raise
+    ``NotImplementedError`` and its memoized ``connection`` property constructs
+    ``_ConnectionRecord(self)`` directly. The supported in-memory SQLite URL
+    (``sqlite+aiosqlite:///:memory:``) selects ``StaticPool``, so this function
+    also replaces that pool instance's ``_do_get`` — the path
+    ``Pool.connect()``/``engine.connect()`` uses — with the same safe
+    construction order. It mirrors ``StaticPool._do_get``, including the
+    ``_is_hard_or_soft_invalidated()`` refresh, but memoizes a record in
+    ``pool.__dict__["connection"]`` only after construction succeeds. A failed
+    half-built record is never cached, and the next checkout opens a fresh
+    connection.
+
+    The private names and construction paths above match SQLAlchemy 2.0.48, the
+    version locked by ``apps/control-plane/uv.lock``. A future SQLAlchemy
+    release that moves ``_do_get``, ``_ConnectionRecord`` or the ``connection``
+    cache would bypass this hook, so the file-backed and ``StaticPool``
+    regression tests are the upgrade guard.
     """
 
     pool = engine.sync_engine.pool
     if getattr(pool, "_onestep_checkout_cleanup", False):
         return True
 
-    def _create_connection() -> Any:
-        # ``__new__`` first so the half-built record is reachable if ``__init__``
-        # raises: that is the only handle on a connection whose checkout was cut
-        # short, and ``_ConnectionRecord.checkout`` never gets it back.
-        record = _ConnectionRecord.__new__(_ConnectionRecord)
-        try:
-            _ConnectionRecord.__init__(record, pool)
-        except BaseException:
-            abandoned = record.dbapi_connection
-            if abandoned is not None:
-                record.dbapi_connection = None
-                _close_abandoned_connection(pool, abandoned)
-            raise
-        return record
+    if isinstance(pool, StaticPool):
 
-    pool._create_connection = _create_connection
+        def _static_pool_do_get() -> Any:
+            record = pool.__dict__.get("connection")
+            if record is None:
+                record = _create_connection_record(pool)
+                pool.__dict__["connection"] = record
+            if record._is_hard_or_soft_invalidated():
+                del pool.__dict__["connection"]
+                record = _create_connection_record(pool)
+                pool.__dict__["connection"] = record
+            return record
+
+        pool._do_get = _static_pool_do_get
+    else:
+
+        def _create_connection() -> Any:
+            return _create_connection_record(pool)
+
+        pool._create_connection = _create_connection
+
     pool._onestep_checkout_cleanup = True
     return True
 

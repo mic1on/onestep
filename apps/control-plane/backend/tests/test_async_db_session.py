@@ -54,6 +54,7 @@ from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import DetachedInstanceError
+from sqlalchemy.pool import StaticPool
 
 #: Real PostgreSQL for the production-path test. Opt in, so a machine without a
 #: database keeps a green suite; CI is expected to set it when it has one.
@@ -899,6 +900,128 @@ def test_cancellation_inside_a_connect_listener_does_not_abandon_the_connection(
         "a connect listener cancelled after the connection was created abandoned "
         "it: it was never closed, so its worker thread will later write into the "
         "closed event loop (RuntimeError: Event loop is closed, #319)"
+    )
+
+
+def test_static_pool_cancelled_checkout_does_not_abandon_the_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``StaticPool`` bypasses ``Pool._create_connection`` and must still clean up.
+
+    ``sqlite+aiosqlite:///:memory:`` selects SQLAlchemy's ``StaticPool``. Unlike
+    the file-backed pools, ``StaticPool.connection`` constructs
+    ``_ConnectionRecord(self)`` directly; its ``_create_connection`` raises
+    ``NotImplementedError``. Wrapping only ``_create_connection`` therefore
+    never sees this checkout, and a cancellation inside a connect listener
+    leaves the already-created aiosqlite/``sqlite3`` connection unclosed.
+
+    The listener parks on an asyncio Event instead of sleeping, so the cancel is
+    guaranteed to land after the connection exists but before the record is
+    returned. The assertion checks both that the driver was closed and that the
+    underlying ``sqlite3`` handle refuses further operations. The test then
+    proves the failed record was not memoized: a later checkout opens a fresh
+    connection, keeps an in-memory row across two sessions (StaticPool's reason
+    to exist), and disposes it cleanly.
+    """
+
+    opened: list[aiosqlite.Connection] = []
+    closed: list[aiosqlite.Connection] = []
+    sqlite_handles: list[sqlite3.Connection] = []
+    real_init = aiosqlite.Connection.__init__
+    real_close = aiosqlite.Connection.close
+    real_create_function = aiosqlite.Connection.create_function
+    real_sqlite_connect = sqlite3.connect
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    park_next = True
+
+    def recording_init(self: aiosqlite.Connection, *args: Any, **kwargs: Any) -> None:
+        real_init(self, *args, **kwargs)
+        opened.append(self)
+
+    async def recording_close(self: aiosqlite.Connection) -> None:
+        await real_close(self)
+        closed.append(self)
+
+    async def parking_create_function(
+        self: aiosqlite.Connection, *args: Any, **kwargs: Any
+    ) -> None:
+        nonlocal park_next
+        if park_next:
+            park_next = False
+            entered.set()
+            await release.wait()
+        await real_create_function(self, *args, **kwargs)
+
+    def recording_sqlite_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        handle = real_sqlite_connect(*args, **kwargs)
+        sqlite_handles.append(handle)
+        return handle
+
+    def handle_is_closed(handle: sqlite3.Connection) -> bool:
+        try:
+            handle.total_changes
+        except sqlite3.ProgrammingError:
+            return True
+        return False
+
+    monkeypatch.setattr(aiosqlite.Connection, "__init__", recording_init)
+    monkeypatch.setattr(aiosqlite.Connection, "close", recording_close)
+    monkeypatch.setattr(aiosqlite.Connection, "create_function", parking_create_function)
+    monkeypatch.setattr(sqlite3, "connect", recording_sqlite_connect)
+
+    engine = create_async_engine_from_url("sqlite+aiosqlite:///:memory:")
+    assert isinstance(engine.sync_engine.pool, StaticPool), (
+        "sqlite+aiosqlite:///:memory: is expected to select SQLAlchemy's StaticPool"
+    )
+    factory = create_async_session_factory(engine)
+
+    async def work_unit() -> None:
+        async with factory() as session:
+            await session.execute(text("SELECT 1"))
+
+    async def scenario() -> None:
+        task = asyncio.create_task(work_unit())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert opened, "the connection was not created before the listener parked"
+            assert sqlite_handles, "the connector never produced a sqlite3 handle"
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+            assert closed == opened, (
+                "a cancelled StaticPool connect listener abandoned its aiosqlite "
+                "connection unclosed"
+            )
+            assert handle_is_closed(sqlite_handles[0]), (
+                "a cancelled StaticPool connect listener left its sqlite3 handle open"
+            )
+
+            # Recovery: the failed record must not be cached, and the next
+            # connection must be memoized so the in-memory database survives
+            # across sessions.
+            async with factory() as session:
+                await session.execute(text("CREATE TABLE staticpool_probe (value INTEGER)"))
+                await session.execute(text("INSERT INTO staticpool_probe VALUES (42)"))
+                await session.commit()
+            async with factory() as session:
+                result = await session.execute(text("SELECT value FROM staticpool_probe"))
+                assert int(result.scalar_one()) == 42
+        finally:
+            release.set()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+    assert len(opened) == 2, (
+        "the failed StaticPool record was cached or the recovered in-memory "
+        "connection was not reused"
+    )
+    assert closed == opened, "disposing the StaticPool left an aiosqlite connection unclosed"
+    assert sqlite_handles and all(handle_is_closed(handle) for handle in sqlite_handles), (
+        "disposing the StaticPool left a sqlite3 handle open"
     )
 
 
