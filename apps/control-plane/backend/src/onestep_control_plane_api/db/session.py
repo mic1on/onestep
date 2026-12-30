@@ -313,6 +313,51 @@ def _create_connection_record(pool: Any) -> Any:
     return record
 
 
+def _install_checkout_cleanup_on_pool(pool: Any) -> None:
+    """Install the failed-checkout cleanup hook on one pool instance."""
+
+    if getattr(pool, "_onestep_checkout_cleanup", False):
+        return
+
+    if isinstance(pool, StaticPool):
+
+        def _static_pool_do_get() -> Any:
+            record = pool.__dict__.get("connection")
+            if record is None:
+                record = _create_connection_record(pool)
+                pool.__dict__["connection"] = record
+            if record._is_hard_or_soft_invalidated():
+                del pool.__dict__["connection"]
+                record = _create_connection_record(pool)
+                pool.__dict__["connection"] = record
+            return record
+
+        pool._do_get = _static_pool_do_get
+    else:
+
+        def _create_connection() -> Any:
+            return _create_connection_record(pool)
+
+        pool._create_connection = _create_connection
+
+    pool._onestep_checkout_cleanup = True
+
+
+def _reinstall_checkout_cleanup_on_dispose(sync_engine: Engine) -> None:
+    """Restore the checkout cleanup hook after ``Engine.dispose()``.
+
+    SQLAlchemy 2.0.48's ``Engine.dispose()`` replaces the pool via
+    ``pool.recreate()``, which returns a fresh stock pool without the instance
+    overrides installed on the old one. ``engine_disposed`` fires after that
+    replacement is assigned, so reinstalling here keeps the cleanup invariant
+    across engine reuse. The module-level function also lets
+    :func:`install_checkout_cleanup` detect it with ``event.contains`` and avoid
+    duplicate listener registrations.
+    """
+
+    _install_checkout_cleanup_on_pool(sync_engine.pool)
+
+
 def install_checkout_cleanup(engine: AsyncEngine) -> bool:
     """Close a connection whose pool checkout failed before it was registered.
 
@@ -374,39 +419,31 @@ def install_checkout_cleanup(engine: AsyncEngine) -> bool:
     half-built record is never cached, and the next checkout opens a fresh
     connection.
 
-    The private names and construction paths above match SQLAlchemy 2.0.48, the
-    version locked by ``apps/control-plane/uv.lock``. A future SQLAlchemy
-    release that moves ``_do_get``, ``_ConnectionRecord`` or the ``connection``
-    cache would bypass this hook, so the file-backed and ``StaticPool``
-    regression tests are the upgrade guard.
+    ``Engine.dispose()`` also replaces the pool: on SQLAlchemy 2.0.48 it calls
+    ``pool.recreate()``, which returns a fresh stock ``StaticPool``,
+    ``QueuePool`` or ``NullPool`` with none of the instance overrides above.
+    This function therefore also registers a module-level ``engine_disposed``
+    listener on ``engine.sync_engine`` (idempotently, via ``event.contains``).
+    That event fires after the replacement pool is assigned, so the listener
+    reinstalls the hook on it and a disposed-then-reused SQLite engine keeps
+    the cleanup invariant. The listener is attached only to engines that call
+    this function, which is the SQLite path; PostgreSQL never registers it and
+    its pool remains untouched.
+
+    The private names, construction paths and ``engine_disposed`` timing above
+    match SQLAlchemy 2.0.48, the version locked by
+    ``apps/control-plane/uv.lock``. A future SQLAlchemy release that moves
+    ``_do_get``, ``_ConnectionRecord``, the ``connection`` cache or the dispose
+    event would bypass this hook, so the file-backed, ``StaticPool`` and
+    dispose/reuse regression tests are the upgrade guard.
     """
 
-    pool = engine.sync_engine.pool
-    if getattr(pool, "_onestep_checkout_cleanup", False):
-        return True
-
-    if isinstance(pool, StaticPool):
-
-        def _static_pool_do_get() -> Any:
-            record = pool.__dict__.get("connection")
-            if record is None:
-                record = _create_connection_record(pool)
-                pool.__dict__["connection"] = record
-            if record._is_hard_or_soft_invalidated():
-                del pool.__dict__["connection"]
-                record = _create_connection_record(pool)
-                pool.__dict__["connection"] = record
-            return record
-
-        pool._do_get = _static_pool_do_get
-    else:
-
-        def _create_connection() -> Any:
-            return _create_connection_record(pool)
-
-        pool._create_connection = _create_connection
-
-    pool._onestep_checkout_cleanup = True
+    sync_engine = engine.sync_engine
+    if not event.contains(
+        sync_engine, "engine_disposed", _reinstall_checkout_cleanup_on_dispose
+    ):
+        event.listen(sync_engine, "engine_disposed", _reinstall_checkout_cleanup_on_dispose)
+    _install_checkout_cleanup_on_pool(sync_engine.pool)
     return True
 
 
