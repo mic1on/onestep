@@ -37,11 +37,11 @@ dependencies = [
 # (`uv sync --frozen --no-dev`) does not ship a test-only driver.
 test = [
   "aiosqlite>=0.22.1",
-  "pytest>=8.4.0",
+  "pytest>=9.2.0",
 ]
 dev = [
   "aiosqlite>=0.22.1",
-  "pytest>=8.4.0",
+  "pytest>=9.2.0",
   "ruff>=0.13.0",
 ]
 
